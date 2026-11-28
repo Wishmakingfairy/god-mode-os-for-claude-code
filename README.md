@@ -67,7 +67,7 @@ To remove: `/plugin uninstall god-mode-os`, or `./uninstall.sh` (add `--purge` t
 ### Try it first, without installing
 
 ```bash
-bash smoke.sh                        # 22 install and hook checks
+bash smoke.sh                        # 23 install and hook checks
 bash tests/install-guard-cases.sh    # 298 guard cases
 bash tests/stop-validator-cases.sh   # 38 stop hook cases
 bash tests/hooks-cases.sh            # 61 cases for the other hooks
@@ -87,7 +87,7 @@ On by default:
 | `session-retro` | at the end of a reply | Once a session has 5 or more tool calls, keeps a short summary in `~/.god-mode-os/retros/<project>/`. Nothing is written into your repo. |
 | `capability-manifest` | at session start | Tells Claude how many skills and MCP servers are installed, so it checks before saying it lacks a tool. |
 
-Off until you switch them on. These two come with the plugin install only; `install.sh` does not link them yet:
+Off until you switch them on. Both the plugin install and `install.sh` set them up:
 
 | Hook | Switch | What it does |
 |---|---|---|

@@ -82,11 +82,12 @@ link_hook() {
 
 # Add a hook entry to settings.json under .hooks.<event>[].hooks[].
 # Path is shell-quoted so paths containing spaces work when Claude Code runs them.
+# Optional third argument: the program that runs the hook (default bash).
 register_hook() {
-    local event="$1" hook_path="$2"
+    local event="$1" hook_path="$2" runner="${3:-bash}"
     local tmp cmd
     tmp=$(mktemp) || { echo "ERROR: mktemp failed (disk full or /tmp not writable?)"; exit 1; }
-    cmd=$(printf 'bash %q' "$hook_path")
+    cmd=$(printf '%s %q' "$runner" "$hook_path")
     jq --arg event "$event" --arg cmd "$cmd" '
         .hooks //= {} |
         .hooks[$event] //= [] |
@@ -114,6 +115,14 @@ install_discipline() {
     fi
     if link_hook "$GMOS_REPO/hooks/discipline/session-retro.sh"; then
         register_hook "Stop" "$CC_HOOKS_DIR/session-retro.sh"
+    fi
+    # The two opt-in hooks. Linked and registered like the rest, and they do
+    # nothing until their switch file exists (see README, "Opt-in hooks").
+    if link_hook "$GMOS_REPO/hooks/discipline/push-gate.sh"; then
+        register_hook "PreToolUse" "$CC_HOOKS_DIR/push-gate.sh"
+    fi
+    if link_hook "$GMOS_REPO/hooks/discipline/dash-guard.py"; then
+        register_hook "PreToolUse" "$CC_HOOKS_DIR/dash-guard.py" python3
     fi
     link_hook "$GMOS_REPO/hooks/discipline/discipline-toggle.sh" || true
 
