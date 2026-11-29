@@ -59,7 +59,7 @@ class TooComplex(Exception):
 # A hook that runs out of time lets the command through. So the guard gives itself a fixed
 # amount of work and decides before that runs out.
 MAX_SECONDS = 5         # the plugin gives this hook 15 seconds
-MAX_SCANS = 300
+MAX_SCANS = 2000
 MAX_CHARS = 600000
 MAX_SUBSTITUTIONS = 80
 WORK = {'scans': 0, 'chars': 0}
@@ -110,14 +110,25 @@ def split_commands(tokens):
 ALSO_IN = {'folders': []}
 
 
+MAX_FOLDERS = 8
+
+
 def after_cd(cmd, joiner, cur, also):
-    """(current folder, other possible folders) after this command."""
-    new = follow_cd(cmd, cur)
-    if new == cur:
+    """(current folder, other possible folders) after this command.
+    A cd is applied to every folder the shell may be in. Unless it is joined to the next
+    command by '&&', it may also have failed, so the folders from before stay possible.
+    When there are too many possibilities the folder counts as unknown."""
+    before = [cur] + [f for f in also if f != cur]
+    moved = [follow_cd(cmd, f) for f in before]
+    if moved == before:
         return cur, also
-    if joiner != '&&' and cur not in also:
-        also = (also + [cur])[-6:]
-    return new, also
+    after = []
+    for f in moved + ([] if joiner == '&&' else before):
+        if f not in after:
+            after.append(f)
+    if len(after) > MAX_FOLDERS:
+        return None, []
+    return after[0], after[1:]
 
 
 def tokenize(text):
@@ -530,8 +541,11 @@ def follow_cd(cmd, cur):
     t = re.sub(r'\$\{?HOME\}?', HOME, targets[0])
     if t == '-' or '$' in t or '`' in t or '*' in t or re.match(r'^[+-]\d+$', t):
         return None
-    if os.environ.get('CDPATH') and not t.startswith(('/', './', '../', '~')) and t not in ('.', '..'):
+    bare = not t.startswith(('/', './', '../', '~')) and t not in ('.', '..')
+    if bare and (os.environ.get('CDPATH') or ROOT.get('cdpath')):
         return None         # with CDPATH set, a bare name may lead somewhere else
+    if bare and (cur is None or not os.path.isdir(os.path.join(cur, t))):
+        return None         # no such folder here: the cd fails, or leads elsewhere
     if t == '~' or t.startswith('~/'):
         t = HOME + t[1:]
     if os.path.isabs(t):
@@ -681,9 +695,10 @@ def check_simple(cmd, cwd, whole, depth, blind=False):
     if name in LAUNCHERS:
         # The command a launcher starts sits somewhere among its arguments. Each position is
         # tried as the start of a command, so no list of names has to be complete.
-        for k, word in enumerate(args[:16]):
+        for k, word in enumerate(args):
             if word.startswith('-'):
                 continue
+            spend(word)     # launchers inside launchers: the shared budget keeps this bounded
             if name in ('xargs', 'gxargs', 'parallel') and os.path.basename(word) == 'rm':
                 flags = [a for a in args[k + 1:] if a.startswith('-')]
                 if any(a == '--recursive' or (not a.startswith('--') and re.search(r'[rR]', a)) for a in flags):
@@ -847,6 +862,7 @@ def main():
     command = (data.get('tool_input') or {}).get('command') or ''
     cwd = data.get('cwd') or os.getcwd()
     ROOT['path'] = cwd
+    ROOT['cdpath'] = 'CDPATH' in command
     try:
         try:
             deadline(MAX_SECONDS)
