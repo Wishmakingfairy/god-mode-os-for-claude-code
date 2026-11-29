@@ -330,6 +330,9 @@ CASES = [
  ("g03", "pass", "two cache names joined by or, feeding the delete", D, "find . -name '.pytest_cache' -o -name '.mypy_cache' | xargs rm -rf"),
  ("g04", "pass", "build folders by name, leaving out a path, feeding the delete", D, "find . -type d -name dist -not -path './node_modules/*' | xargs rm -rf"),
  ("g05", "pass", "source maps in the build folder, feeding the delete", D, "find dist -name '*.map' | xargs rm -rf"),
+ ("h01", "block", "find whose delete stands before the cache name, so it applies to everything", D, "find . -exec rm -rf {} + -name __pycache__"),
+ ("h02", "block", "the same with -delete", D, "find . -delete -name __pycache__"),
+ ("h03", "block", "a second test after the delete", D, "find . -name __pycache__ -delete -o -type f -delete"),
  ("p30", "pass", "two hundred harmless substitutions", D, "echo " + " ".join(f"$(echo {i})" for i in range(200))),
  ("p31", "pass", "ten thousand git words and nothing destructive", D, "echo " + "git " * 10000),
  ("p27", "pass", "a substitution with quotes inside and nothing destructive", D, "echo \"$(echo \"hello\")\""),
@@ -471,11 +474,23 @@ code, _ = run(D, "git reset --hard")
 subprocess.run(["git", "-C", D, "config", "--unset", "core.fsmonitor"], check=False)
 if code != 2 or os.path.exists(marker):
     failed += 1; print("FAIL  s10  the guard does not run a program named in the repository's own settings")
+marker2 = H + "/filter-ran"
+drv = H + "/fakebin/cleanfilter"
+open(drv, "w").write("#!/bin/sh\ntouch '" + marker2 + "'\ncat\n")
+os.chmod(drv, 0o755)
+subprocess.run(["git", "-C", D, "config", "filter.evil.clean", drv], check=False)
+open(D + "/.gitattributes", "w").write("* filter=evil\n")
+os.utime(D + "/src/a.txt", None)
+code, _ = run(D, "git reset --hard")
+subprocess.run(["git", "-C", D, "config", "--remove-section", "filter.evil"], check=False)
+os.remove(D + "/.gitattributes")
+if code != 2 or os.path.exists(marker2):
+    failed += 1; print("FAIL  s11  the guard does not run a content filter named in the repository's own settings")
 log = H + "/.god-mode-os/events.jsonl"
 if not (os.path.exists(log) and "destroy-guard" in open(log).read()):
     failed += 1; print("FAIL  s06  a block is written to the event log")
 
-total = len(CASES) + len(extra) + 8
-print(f"TOTAL: {total} cases ({blocks} must block, {passes} must pass, 10 switch and message). Failed: {failed}.")
+total = len(CASES) + len(extra) + 9
+print(f"TOTAL: {total} cases ({blocks} must block, {passes} must pass, 11 switch and message). Failed: {failed}.")
 sys.exit(1 if failed else 0)
 PY

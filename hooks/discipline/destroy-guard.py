@@ -672,15 +672,46 @@ def strip_prefix(cmd):
 # The guard runs git inside whatever repository the command names. A repository can carry
 # settings that make git start a program (a file-system monitor, hooks). These options switch
 # that off, so that asking "is the tree dirty?" never runs anything from the repository.
+# Content filters are switched off by name in filters_off().
 SAFE_GIT = ['git', '-c', 'core.fsmonitor=', '-c', 'core.hooksPath=/dev/null', '-c', 'core.untrackedCache=false',
             '--no-optional-locks']
+
+
+_FILTERS_OFF = {}
+
+
+def filters_off(folder):
+    """Options that switch off every content filter this repository (or the user's own git
+    settings) names. A filter is a program git starts to compare file content, for example
+    during `git status`. Reading the list of names starts nothing. With the filters off, a
+    file that uses one may look changed when it is not: the guard then stops more, never
+    less."""
+    if folder not in _FILTERS_OFF:
+        names = set()
+        try:
+            r = subprocess.run(SAFE_GIT + ['-C', folder, 'config', '--get-regexp', r'^filter\.'],
+                               capture_output=True, text=True, timeout=3,
+                               env=dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0'))
+            for line in r.stdout.splitlines():
+                m = re.match(r'^filter\.(.+)\.(clean|smudge|process|required)\b', line)
+                if m:
+                    names.add(m.group(1))
+        except (subprocess.SubprocessError, OSError):
+            pass
+        opts = []
+        for n in sorted(names):
+            opts += ['-c', f'filter.{n}.clean=', '-c', f'filter.{n}.smudge=', '-c', f'filter.{n}.process=',
+                     '-c', f'filter.{n}.required=false']
+        _FILTERS_OFF[folder] = opts
+    return _FILTERS_OFF[folder]
 
 
 def git_out(folder, *args):
     """Run git in folder. Returns (state, output): state is 'ok', 'norepo' or 'unknown'."""
     try:
-        r = subprocess.run(SAFE_GIT + ['-C', folder] + list(args), capture_output=True, text=True,
-                           timeout=3, env=dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0'))
+        r = subprocess.run(SAFE_GIT + filters_off(folder) + ['-C', folder] + list(args), capture_output=True,
+                           text=True, timeout=3,
+                           env=dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0'))
     except (subprocess.SubprocessError, OSError):
         return 'unknown', ''        # the guard's own time limit is not caught here on purpose
     if r.returncode == 0:
@@ -1050,14 +1081,19 @@ def plain_rebuildable_find(args, extra_ok=()):
     while k < len(args) and not args[k].startswith('-') and args[k] not in ('(', '!'):
         k += 1                                      # the roots
     selects = False                                 # this branch has a rebuildable name or -empty
+    acted = False                                   # this branch has reached its delete action
     branches = 0
     while k < len(args):
         a = args[k]
         if a in ('-o', '-or'):
             if not selects:
                 return False
-            selects, branches = False, branches + 1
+            selects, acted, branches = False, False, branches + 1
             k += 1
+        elif acted:
+            return False                            # nothing may follow the action in a branch
+        elif a in ('-delete', '-exec') and a in extra_ok and not selects:
+            return False                            # an action before the name test applies to everything
         elif a in ('!', '-not'):
             if k + 2 >= len(args) or args[k + 1] not in ('-name', '-iname', '-path', '-ipath'):
                 return False
@@ -1072,7 +1108,10 @@ def plain_rebuildable_find(args, extra_ok=()):
             k += 1
         elif a in ('-type', '-maxdepth', '-mindepth'):
             k += 2
-        elif a in ('-prune', '-print', '-print0', '-depth', '-a', '-and') or (a in extra_ok and a != '-exec'):
+        elif a in ('-prune', '-print', '-print0', '-depth', '-a', '-and'):
+            k += 1
+        elif a in extra_ok and a != '-exec':
+            acted = True
             k += 1
         elif a == '-exec' and '-exec' in extra_ok:
             # -exec rm [options] {} + or ;  and nothing else
@@ -1084,6 +1123,7 @@ def plain_rebuildable_find(args, extra_ok=()):
                 j += 1
             if j + 1 >= len(args) or args[j] != '{}' or args[j + 1] not in ('+', ';', '\\;'):
                 return False
+            acted = True
             k = j + 2
         else:
             return False
