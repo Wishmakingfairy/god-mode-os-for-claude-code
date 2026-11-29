@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use or refer to this software, please cite it as below."
+title: "god-mode-os: discipline hooks for Claude Code"
+abstract: "Hooks for Claude Code that make it ask before it changes its own config and rules files, and name a source when it gives a percentage. Measured with and without the plugin."
+type: software
+authors:
+  - family-names: "Gabrans Zukovs"
+    given-names: "Harald"
+version: 0.2.0
+date-released: 2026-11-29
+license: MIT
+repository-code: "https://github.com/Wishmakingfairy/god-mode-os-for-claude-code"
+url: "https://github.com/Wishmakingfairy/god-mode-os-for-claude-code"
+keywords:
+  - claude-code
+  - claude-code-hooks
+  - ai-agents
+  - agent-guardrails
+  - developer-tools

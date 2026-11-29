@@ -10,7 +10,7 @@
 - `push-gate` hook, off by default. When switched on, a publish command (`git push`, `gh repo create`, `gh pr create` and similar) needs a fresh, single-use approval that names the owner and the visibility.
 - `dash-guard` hook, off by default. Stops long dashes being written into files.
 - `install.sh` and `uninstall.sh` now set up and remove `push-gate` and `dash-guard` too, so the script and the plugin install give the same hooks.
-- Test suites in `tests/`: 298 guard cases, 38 stop-validator cases, 61 cases for the small hooks. CI runs them on Linux and macOS.
+- Test suites in `tests/`: 298 guard cases, 38 stop-validator cases, 61 cases for the small hooks. They are not in CI yet.
 - `evals/`: 9 with/without cases for `claude plugin eval`.
 
 ### Changed

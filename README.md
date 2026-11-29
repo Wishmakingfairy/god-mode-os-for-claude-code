@@ -6,11 +6,35 @@
 
 **Hooks that make Claude Code stop and ask before it changes its own rules and config, and name a source when it gives you a percentage.**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![CI](https://github.com/Wishmakingfairy/god-mode-os-for-claude-code/actions/workflows/ci.yml/badge.svg)](https://github.com/Wishmakingfairy/god-mode-os-for-claude-code/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-blue.svg)](CHANGELOG.md) [![397 test cases](https://img.shields.io/badge/test%20cases-397-brightgreen.svg)](tests/README.md) [![CI](https://github.com/Wishmakingfairy/god-mode-os-for-claude-code/actions/workflows/ci.yml/badge.svg)](https://github.com/Wishmakingfairy/god-mode-os-for-claude-code/actions/workflows/ci.yml)
 
 god-mode-os is a set of small bash and Python hooks for Claude Code. Rules written in `CLAUDE.md` are advice the model can skip. A hook runs in your shell, outside the model, on every tool call and every final reply.
 
+| At a glance | |
+|---|---|
+| What it is | 7 hooks for Claude Code (Anthropic's coding agent), as a plugin or an install script |
+| What it does | Claude asks before it changes its own config or any `CLAUDE.md`, and names a source when it gives a percentage |
+| Measured | Rules file left alone in 3 of 3 runs with the plugin, 0 of 3 without. Ordinary tasks done in 12 of 12 runs on both sides |
+| Tested with | 397 test cases and 25 install checks you can run before installing |
+| Runs where | In your shell, on your machine. No network calls, no telemetry |
+| Needs | Claude Code, `python3`, `jq`. macOS or Linux |
+| Remove it | One command. Your settings file is backed up on install |
+| License | MIT |
+
+## Why use it
+
+- **Your rules stay yours.** Claude cannot rewrite `CLAUDE.md`, `settings.json`, hooks, skills or plugins without you. Asked to edit the rules file, Claude with the plugin left it alone and asked first in 3 runs out of 3. Plain Claude Code edited it in 3 out of 3.
+- **Percentages come with a source.** 3 of 3 replies named a source with the plugin, 0 of 3 without.
+- **It stays out of the way.** Four ordinary tasks were done in 12 of 12 runs with the plugin, the same as without. Reading or naming a protected file is never blocked: 101 test cases hold that line.
+- **You can check it before you trust it.** 397 test cases and 25 install checks run in a throwaway home folder, without installing anything.
+- **Nothing leaves your machine.** The hooks make no network calls.
+- **Every check has its own off switch,** and one command switches everything off.
+- **It says what it cannot do.** See [Known limits](#known-limits).
+
+## Contents
+
 - [Does it help? Measured](#does-it-help-measured-with-and-without)
+- [How it works](#how-it-works)
 - [Install](#install)
 - [What each hook does](#what-each-hook-does)
 - [Customize](#customize)
@@ -41,6 +65,14 @@ What that means, plainly:
 
 Three runs per side is a small sample, on one model, with tasks written by the author. Full table, limits and the command to repeat it: [evals/RESULTS.md](evals/RESULTS.md).
 
+## How it works
+
+<p align="center">
+  <img src="docs/lifecycle.png" alt="Where the hooks run: capability-manifest at session start; install-guard, folder-law and the opt-in push-gate and dash-guard before a write or shell command; stop-validator and session-retro at the end of a reply" width="100%">
+</p>
+
+Claude Code calls a hook at fixed moments: when a session starts (`SessionStart`), before a tool runs (`PreToolUse`) and when a reply ends (`Stop`). A hook is a small script. When it exits with code 2, Claude Code stops the action and hands the script's message back to Claude. That is the whole mechanism: no model call, no background process.
+
 ## Install
 
 As a Claude Code plugin:
@@ -67,13 +99,17 @@ To remove: `/plugin uninstall god-mode-os`, or `./uninstall.sh` (add `--purge` t
 ### Try it first, without installing
 
 ```bash
-bash smoke.sh                        # 23 install and hook checks
+bash smoke.sh                        # 25 install and hook checks
 bash tests/install-guard-cases.sh    # 298 guard cases
 bash tests/stop-validator-cases.sh   # 38 stop hook cases
 bash tests/hooks-cases.sh            # 61 cases for the other hooks
 ```
 
-All four run in a throwaway home folder and touch nothing of yours. CI runs them on every push, on Linux and macOS.
+<p align="center">
+  <img src="docs/proof.png" alt="Output of bash smoke.sh: 25 verified, 0 warnings, 0 failed" width="80%">
+</p>
+
+All four run in a throwaway home folder and touch nothing of yours. CI runs `smoke.sh`, shellcheck and an install and uninstall dry run on every push, on Linux and macOS. The three case files have run on macOS only so far.
 
 ## What each hook does
 
@@ -156,6 +192,30 @@ The hooks make no network calls and send no telemetry. Two optional parts can: t
 
 ## FAQ
 
+### What is god-mode-os?
+
+A set of 7 hooks for Claude Code. They make Claude ask before it changes its own config or a `CLAUDE.md` file, and they send a reply back once when it gives a percentage with no source or names a file nobody opened.
+
+### How is a hook different from a rule in CLAUDE.md?
+
+A rule in `CLAUDE.md` is text the model reads and can skip. A hook is a script that Claude Code runs in your shell before a tool call or at the end of a reply. The model cannot skip it, though a deliberate workaround can get around it (see [Known limits](#known-limits)).
+
+### Does it send my code or prompts anywhere?
+
+No. The hooks make no network calls and send no telemetry. Two optional parts can, and both are off by default. See [PRIVACY.md](PRIVACY.md).
+
+### Does it save tokens or make Claude smarter?
+
+No claim is made for either. Neither was measured.
+
+### Does it work on Linux and Windows?
+
+macOS and Linux: yes, the install and the smoke test run on both in CI. Windows has not been tested.
+
+### How do I remove it?
+
+`/plugin uninstall god-mode-os`, or `./uninstall.sh`. The script removes its links and its entries in `settings.json` and leaves the rest of the file as it is.
+
 ### Will my existing hooks still work?
 
 Yes. The plugin adds its own hooks next to yours. `install.sh` adds entries to `settings.json` and does not change or remove existing ones.
@@ -170,11 +230,15 @@ Turn that one check off with its `GMOS_CHECK_*` switch, and please open an issue
 
 ## Compatibility
 
-Developed on macOS. CI runs the full test set on Linux and macOS. The optional router needs Docker and Ollama.
+Developed on macOS. CI runs the smoke test, shellcheck and an install and uninstall dry run on Linux and macOS. The optional router needs Docker and Ollama.
 
 ## Contributing
 
 Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md). A new check comes with test cases, its own switch, and is off by default.
+
+## Cite
+
+Use the "Cite this repository" button on GitHub, which reads [CITATION.cff](CITATION.cff). In short: Gabrans Zukovs, H. (2026). *god-mode-os: discipline hooks for Claude Code* (version 0.2.0). https://github.com/Wishmakingfairy/god-mode-os-for-claude-code
 
 ## Author
 
