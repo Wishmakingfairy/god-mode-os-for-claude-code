@@ -42,7 +42,8 @@ CACHE_ROOTS = ('~/.cache', '~/Library/Caches', '~/Library/Developer/Xcode/Derive
 REBUILDABLE = {'__pycache__', '*.pyc', '*.pyo', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox',
                'node_modules', '*.egg-info', '.DS_Store', '*.o', '*.class', '*.tmp', '*.log', '.cache',
                '.turbo', '.next', '.nuxt', '.parcel-cache', 'coverage', '.coverage', '.nyc_output',
-               'dist', 'build', 'target', '.gradle', '*.orig', '*.rej', 'Thumbs.db'}
+               'dist', 'build', 'target', '.gradle', '*.orig', '*.rej', 'Thumbs.db', '*.map',
+               '*.tsbuildinfo', '.eslintcache', '.sass-cache', '*.swp'}
 # What happened earlier in the same command line: `git stash && git reset --hard` loses nothing.
 CHAIN = {'saved': None, 'added': None}
 TEMP_ROOTS = ('/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp', '/var/folders', '/private/var/folders')
@@ -104,7 +105,7 @@ def inside(path, root):
 
 def is_temp(path):
     """A system temp folder, unless the home folder itself lives there."""
-    return any(inside(path, r) for r in TEMP_ROOTS) and not inside(path, real(HOME))
+    return any(path != r and inside(path, r) for r in TEMP_ROOTS) and not inside(path, real(HOME))
 
 
 def split_commands(tokens):
@@ -956,6 +957,8 @@ def check_rm(args, cwd, whole):
                             "Use the full path of the folder you mean.")
             written_out += spell_out(t, cwd, raw)
         for t in written_out:
+            if t.rstrip('/').rsplit('/', 1)[-1] in ('*', '.*'):
+                t = t.rstrip('/')           # "*/" names every folder: the same as "*"
             star = t in ('*', '.*', './*', './.*') or t.endswith('/*') or t.endswith('/.*')
             base = t[:-1].rstrip('/') if star else t.rstrip('/')
             if star and base in ('', '.'):
@@ -1036,28 +1039,55 @@ def find_roots_and_patterns(args):
 
 
 def plain_rebuildable_find(args, extra_ok=()):
-    """True when a find expression is nothing but an AND of tests that select rebuildable names:
-    -name/-path with a name from REBUILDABLE, plus -type, -prune, -print, depth limits. An -o,
-    a '!', brackets or any other test or action can select something else, and then the find
-    does not count as narrow."""
+    """True when a find expression can only select things that hold nothing worth keeping.
+    The expression may be one or more branches joined by -o. Every branch must be a plain AND
+    of harmless tests and must contain a -name/-path with a name from REBUILDABLE, or -empty
+    (an empty file or folder holds nothing). A branch without such a test, a test this guard
+    does not know, or brackets can select something else, and then the find is not narrow.
+    "-not -path X" and "! -name X" are allowed: leaving something out only narrows.
+    extra_ok: actions allowed at the end of a branch, for example -delete."""
     k = 0
     while k < len(args) and not args[k].startswith('-') and args[k] not in ('(', '!'):
         k += 1                                      # the roots
-    seen_name = False
+    selects = False                                 # this branch has a rebuildable name or -empty
+    branches = 0
     while k < len(args):
         a = args[k]
-        if a in ('-name', '-iname', '-path', '-ipath'):
+        if a in ('-o', '-or'):
+            if not selects:
+                return False
+            selects, branches = False, branches + 1
+            k += 1
+        elif a in ('!', '-not'):
+            if k + 2 >= len(args) or args[k + 1] not in ('-name', '-iname', '-path', '-ipath'):
+                return False
+            k += 3                                  # leaves something out: any pattern is fine
+        elif a in ('-name', '-iname', '-path', '-ipath'):
             if k + 1 >= len(args) or args[k + 1] not in REBUILDABLE:
                 return False
-            seen_name = True
+            selects = True
             k += 2
+        elif a == '-empty':
+            selects = True
+            k += 1
         elif a in ('-type', '-maxdepth', '-mindepth'):
             k += 2
-        elif a in ('-prune', '-print', '-print0', '-depth', '-a', '-and') or a in extra_ok:
+        elif a in ('-prune', '-print', '-print0', '-depth', '-a', '-and') or (a in extra_ok and a != '-exec'):
             k += 1
+        elif a == '-exec' and '-exec' in extra_ok:
+            # -exec rm [options] {} + or ;  and nothing else
+            j = k + 1
+            if j >= len(args) or args[j].rsplit('/', 1)[-1] != 'rm':
+                return False
+            j += 1
+            while j < len(args) and args[j].startswith('-'):
+                j += 1
+            if j + 1 >= len(args) or args[j] != '{}' or args[j + 1] not in ('+', ';', '\\;'):
+                return False
+            k = j + 2
         else:
             return False
-    return seen_name
+    return selects
 
 
 def check_find(args, cwd):
@@ -1067,7 +1097,7 @@ def check_find(args, cwd):
     roots, patterns = find_roots_and_patterns(args)
     filtered = bool(patterns) or any(a in ('-regex', '-mtime', '-mmin', '-newer', '-size', '-empty') for a in args)
     everything = any(q.strip('*?.') == '' for q in patterns)
-    rebuildable = plain_rebuildable_find(args, extra_ok=('-delete',))
+    rebuildable = plain_rebuildable_find(args, extra_ok=('-delete', '-exec'))
     root = project_root()
     for r in roots:
         t = tilde(re.sub(r'\$\{?HOME\}?', HOME, r))
@@ -1079,7 +1109,7 @@ def check_find(args, cwd):
             continue
         broad = path in ('/', real(HOME)) or os.path.dirname(path) == '/'
         whole_project = inside(root, path) or not inside(path, root)
-        if broad or everything or (whole_project and not filtered):
+        if broad or everything or (whole_project and not filtered and not rebuildable):
             raise Block(f"find with a delete on '{r}'" + ('' if filtered and not everything else ' and no real filter') + '.',
                         "Run it without the delete first and read the list.")
         if not rebuildable and os.path.isdir(path) and git_dirty(repo_of(path, root), [path], tracked_only=True):

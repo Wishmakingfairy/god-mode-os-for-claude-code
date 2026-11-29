@@ -161,6 +161,10 @@ TR3="$T/t3.jsonl"
 printf '%s\n' '{"type":"user","message":{"role":"user","content":"Log in to the admin page. The password is hunter2!! and the passphrase: open-sesame-99"}}' '{"type":"user","message":{"role":"user","content":"Then export the report."}}' > "$TR3"
 save_as "$TR3" "$HOME/proj" s6
 ! grep -rq "hunter2\|open-sesame" "$STATE"; truth m65 $? "a password written out in a sentence is not stored"
+TR4="$T/t4.jsonl"
+printf '%s\n' '{"type":"user","message":{"role":"user","content":"Set DB_PASSWORD=Tr0ub4dorXX3 and aws_secret_access_key = wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY12 in the env file, then deploy."}}' > "$TR4"
+save_as "$TR4" "$HOME/other" s8
+! grep -rq "Tr0ub4dorXX3\|wJalrXUtnFEMI" "$STATE"; truth m68 $? "a value after a name that ends in PASSWORD or contains secret is not stored"
 CTX3=$(restore_as "$HOME/proj" startup s7 | jq -r '.hookSpecificOutput.additionalContext // ""')
 ! echo "$CTX3" | grep -q "\.md"; truth m66 $? "the context does not point Claude at the notes file (it holds the last reply)"
 [ "$(echo "$CTX3" | grep -c "Log in to the admin page")" = "1" ]; truth m67 $? "the first request is not repeated under the latest requests"
