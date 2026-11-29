@@ -120,6 +120,8 @@ class Folders:
       joined by '&&'. With '&&' the old folders are only set aside: after the next ';', '||',
       '|', '&' or line break they are possible again, because that part runs either way.
     - A cd inside ( ... ) or $( ... ) does not last beyond the closing bracket.
+    - A cd that is part of a pipe or a background job runs in a side process in bash and in
+      the shell itself in zsh. So afterwards both the old and the new folder are possible.
     - Too many possibilities count as unknown (None), which stops a relative recursive delete.
     """
 
@@ -128,6 +130,7 @@ class Folders:
         self.aside = []         # old folders set aside by '&&'
         self.chained = False    # the command about to run is joined to the one before by '&&'
         self.saved = []         # states at each open bracket
+        self.last = ''          # the operator before the command about to run
 
     def before_command(self):
         if not self.chained and self.aside:
@@ -148,7 +151,8 @@ class Folders:
                 if g not in moved:
                     moved.append(g)
             if moved != self.now:
-                if core == '&&':
+                side = self.last in ('|', '|&') or core in ('|', '|&', '&') or cmd[0] == 'coproc'
+                if core == '&&' and not side:
                     self.aside += [f for f in self.now if f not in moved and f not in self.aside]
                 else:
                     moved += [f for f in self.now if f not in moved]
@@ -160,6 +164,7 @@ class Folders:
                 self.now, self.aside = self.saved.pop()
         if core:
             self.chained = core == '&&'
+            self.last = core
 
 
 def tokenize(text):
