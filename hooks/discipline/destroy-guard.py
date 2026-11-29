@@ -28,10 +28,26 @@ EVENT_LOG = os.environ.get('GMOS_EVENT_LOG') or os.path.join(GMOS_HOME, 'events.
 
 TEMP_ROOTS = ('/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp', '/var/folders', '/private/var/folders')
 WRAPPERS = {'sudo', 'command', 'time', 'nohup', 'nice', 'env', 'exec', 'builtin', 'doas'}
+# Words of the shell language that stand in front of a command: `then rm ...`, `do git ...`.
+KEYWORDS = {'if', 'then', 'else', 'elif', 'while', 'until', 'do', '!', '{', '(', 'time', 'coproc'}
+# Programs that start another program given in their arguments: `timeout 5 rm ...`,
+# `xargs rm ...`. The command they start is looked for among their arguments.
+LAUNCHERS = {'timeout', 'gtimeout', 'xargs', 'gxargs', 'stdbuf', 'ionice', 'caffeinate', 'watch',
+             'parallel', 'setsid', 'chronic', 'unbuffer', 'flock', 'strace', 'ltrace', 'chroot'}
+# What a launcher may be starting that this guard has rules for.
+TARGETS = {'rm', 'find', 'git', 'dd', 'dropdb', 'terraform', 'tofu', 'docker', 'kubectl', 'aws',
+           'supabase', 'prisma', 'rails', 'rake', 'diskutil', 'eval', 'npx', 'bunx'}
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
-DB_CLIENTS = {'psql', 'mysql', 'mariadb', 'sqlite3', 'sqlcmd', 'clickhouse-client', 'duckdb', 'cockroach'}
-SQL_DESTROY = re.compile(r'\b(drop\s+(database|schema|table)|truncate(\s+table)?\s+\w)', re.I)
+DB_CLIENTS = {'psql', 'mysql', 'mariadb', 'sqlite3', 'sqlcmd', 'clickhouse-client', 'duckdb', 'cockroach',
+              'mongosh', 'mongo', 'redis-cli'}
+SQL_DESTROY = re.compile(r'\b(drop\s+(database|schema|table)|truncate(\s+table)?\s+\w'
+                         r'|dropDatabase\s*\(|\.drop\s*\(|deleteMany\s*\(\s*\{\s*\}|flushall\b|flushdb\b)', re.I)
 SQL_DELETE = re.compile(r'\bdelete\s+from\s+[^;]*', re.I)
+
+
+# The folder Claude Code runs in. "Inside the project" always means inside this folder, also
+# after a cd. Set in main().
+ROOT = {'path': None}
 
 
 class Block(Exception):
@@ -261,6 +277,57 @@ def substitutions(text):
     return found
 
 
+_SIMPLE_ESCAPES = {'n': '\n', 't': '\t', 'r': '\r', 'a': '\a', 'b': '\b', 'e': '\x1b', 'E': '\x1b',
+                   'f': '\f', 'v': '\v', '\\': '\\', "'": "'", '"': '"', '?': '?'}
+
+
+def expand_dollar_quotes(text):
+    """Write out $'...' strings the way the shell reads them: \\x72 is r, \\n a line break.
+    Otherwise a command name can be spelled in escapes and no reader here would know it.
+    The result is put back in plain single quotes, or bare when it holds one itself.
+    $"..." is an ordinary double-quoted string, so only the dollar sign goes. One pass."""
+    if "$'" not in text and '$"' not in text:
+        return text
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text.startswith('$"', i):
+            i += 1
+            continue
+        if not text.startswith("$'", i):
+            out.append(text[i]); i += 1
+            continue
+        j, buf = i + 2, []
+        while j < n and text[j] != "'":
+            c = text[j]
+            if c != '\\' or j + 1 >= n:
+                buf.append(c); j += 1
+                continue
+            d = text[j + 1]
+            if d in _SIMPLE_ESCAPES:
+                buf.append(_SIMPLE_ESCAPES[d]); j += 2
+            elif d == 'x':
+                m = re.match(r'[0-9A-Fa-f]{1,2}', text[j + 2:j + 4])
+                buf.append(chr(int(m.group(0), 16)) if m else 'x'); j += 2 + (len(m.group(0)) if m else 0)
+            elif d in 'uU':
+                m = re.match(r'[0-9A-Fa-f]{1,%d}' % (4 if d == 'u' else 8), text[j + 2:j + 10])
+                try:
+                    buf.append(chr(int(m.group(0), 16)) if m else d)
+                except (ValueError, OverflowError):
+                    buf.append('?')
+                j += 2 + (len(m.group(0)) if m else 0)
+            elif d in '01234567':
+                m = re.match(r'[0-7]{1,3}', text[j + 1:j + 4])
+                buf.append(chr(int(m.group(0), 8) & 0xFF)); j += 1 + len(m.group(0))
+            elif d == 'c' and j + 2 < n:
+                buf.append(chr(ord(text[j + 2]) & 0x1F)); j += 3
+            else:
+                buf.append(c); buf.append(d); j += 2
+        decoded = ''.join(buf)
+        out.append(decoded if "'" in decoded else "'" + decoded + "'")
+        i = j + 1
+    return ''.join(out)
+
+
 def blind_check(text, cwd):
     """The second reading, done for every command: as if no quote and no backslash were
     there. The text is cut at every control character and line break, and each piece is
@@ -273,11 +340,13 @@ def blind_check(text, cwd):
     only text, for example inside a quoted here-document. Text that mentions such a command
     in the middle of a sentence passes, because a piece is checked by its first word."""
     plain = text.replace('\\\n', '').replace('\\', '').replace('"', '').replace("'", '')
+    cur = cwd
     for piece in re.split(r'[;&|\n(){}`]+', plain):
         words = piece.replace('$', ' $').split()
         words = [w for w in words if w != '$']
         if words:
-            check_simple(words, cwd, text, 0, blind=True)
+            check_simple(words, cur, text, 0, blind=True)
+            cur = follow_cd(words, cur)
 
 
 # Commands that take a here-document as plain text: it goes to a file, a message or a filter.
@@ -332,11 +401,16 @@ def heredoc_kind(line):
 # pattern with a limit that a long command could slip past, and one pass over the text.
 _SPLIT = str.maketrans({c: '\n' for c in ';&|(){}`'})
 _DROP = str.maketrans('', '', '"\'\\')
-_SQL_WORDS = ('drop database', 'drop schema', 'drop table', 'truncate ', 'delete from')
+_SQL_WORDS = ('drop database', 'drop schema', 'drop table', 'truncate ', 'delete from', 'dropdatabase',
+              'flushall', 'flushdb')
 
 
 def rough(text):
     """A short description of the first destructive thing found in the text, or None."""
+    try:
+        text = expand_dollar_quotes(text)
+    except Exception:
+        pass
     for piece in text.translate(_DROP).translate(_SPLIT).split('\n'):
         words = [w.strip(',[]') for w in piece.split()]
         if not words:
@@ -376,6 +450,8 @@ def rough(text):
             return 'mkfs'
         if ('terraform' in have or 'tofu' in have) and ('destroy' in have or '-destroy' in have):
             return 'terraform destroy'
+        if ('docker' in have or 'docker-compose' in have) and 'down' in have and ('-v' in have or '--volumes' in have):
+            return 'compose down -v'
         if 'docker' in have and (('volume' in have and ('prune' in have or 'rm' in have))
                                  or ('system' in have and 'prune' in have)):
             return 'docker volume or system prune'
@@ -401,7 +477,7 @@ def strip_prefix(cmd):
     i = 0
     while i < len(cmd):
         t = cmd[i]
-        if re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', t):
+        if re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', t) or t in KEYWORDS:
             i += 1
         elif os.path.basename(t) in WRAPPERS:
             i += 1
@@ -424,13 +500,31 @@ def git_dirty(folder):
         return None
 
 
+def follow_cd(cmd, cur):
+    """The folder a command sequence is in after this command. None = the guard cannot tell."""
+    c = strip_prefix(cmd)
+    if not c or os.path.basename(c[0]) not in ('cd', 'pushd'):
+        return cur
+    targets = [a for a in c[1:] if not a.startswith('-') or a == '-']
+    if not targets:
+        return HOME
+    t = re.sub(r'\$\{?HOME\}?', HOME, targets[0])
+    if t == '-' or '$' in t or '`' in t or '*' in t:
+        return None
+    if t == '~' or t.startswith('~/'):
+        t = HOME + t[1:]
+    if os.path.isabs(t):
+        return real(t)
+    return real(os.path.join(cur, t)) if cur else None
+
+
 def check_rm(args, cwd, whole):
     flags = [a for a in args if a.startswith('-') and a != '--']
     recursive = any(a in ('--recursive',) or (not a.startswith('--') and re.search(r'[rR]', a)) for a in flags)
     if not recursive:
         return
     targets = [a for a in args if not a.startswith('-')]
-    cwd_real = real(cwd)
+    cwd_real = real(ROOT['path'] or cwd or HOME)     # the project folder, not the current one
     for raw in targets:
         t = raw
         if re.search(r'\$\{?HOME\}?', t):
@@ -451,6 +545,9 @@ def check_rm(args, cwd, whole):
         base = t[:-1].rstrip('/') if star else t.rstrip('/')
         if star and base in ('', '.'):
             base = '.'
+        if cwd is None and not os.path.isabs(base):
+            raise Block(f"rm -r on '{raw}' after a cd the guard cannot follow. It cannot tell which folder this deletes.",
+                        "Use the full path of the folder you mean.")
         path = real(base if os.path.isabs(base) else os.path.join(cwd, base or '/'))
         if raw.startswith('/') and base == '':
             path = '/'
@@ -473,6 +570,7 @@ def check_rm(args, cwd, whole):
 
 
 def check_find(args, cwd):
+    cwd = cwd or ROOT['path'] or HOME
     if '-delete' not in args and not ('-exec' in args and 'rm' in args):
         return
     roots = []
@@ -493,6 +591,7 @@ def check_find(args, cwd):
 
 
 def check_git(args, cwd):
+    cwd = cwd or ROOT['path'] or HOME
     folder = cwd
     i = 0
     while i < len(args) and args[i].startswith('-'):
@@ -522,7 +621,8 @@ def check_git(args, cwd):
         if any(p in ('.', './', ':/', '*') for p in paths):
             lose_if_dirty('git checkout .')
     elif sub == 'restore':
-        if any(o in ('.', './', ':/', '*') for o in opts) and '--staged' not in opts:
+        index_only = ('--staged' in opts or '-S' in opts) and '--worktree' not in opts and '-W' not in opts
+        if any(o in ('.', './', ':/', '*') for o in opts) and not index_only:
             lose_if_dirty('git restore .')
     elif sub == 'clean':
         shorts = ''.join(o[1:] for o in opts if o.startswith('-') and not o.startswith('--'))
@@ -556,6 +656,19 @@ def check_simple(cmd, cwd, whole, depth, blind=False):
         return
     name, args = os.path.basename(cmd[0]), cmd[1:]
     joined = ' '.join(cmd)
+
+    if name in LAUNCHERS:
+        for k, word in enumerate(args):
+            base = os.path.basename(word)
+            if base in TARGETS or base in SHELLS or base in DB_CLIENTS or base.startswith('mkfs'):
+                if name in ('xargs', 'gxargs', 'parallel') and base == 'rm':
+                    flags = [a for a in args[k + 1:] if a.startswith('-')]
+                    if any(a == '--recursive' or (not a.startswith('--') and re.search(r'[rR]', a)) for a in flags):
+                        raise Block(f"{name} feeds rm -r with paths from a pipe. The guard cannot see what would be deleted.",
+                                    "Print the list first, then delete the exact paths.")
+                check_simple(args[k:], cwd, whole, depth, blind)
+                return
+        return
 
     if name in SHELLS and '-c' in args:
         k = args.index('-c')
@@ -596,6 +709,10 @@ def check_simple(cmd, cwd, whole, depth, blind=False):
     elif name in ('terraform', 'tofu') and (args[:1] == ['destroy'] or (args[:1] == ['apply'] and '-destroy' in args)):
         raise Block("terraform destroy removes the whole setup, data included.",
                     "Run `terraform plan -destroy` and show the user the list.")
+    elif (name == 'docker-compose' or (name == 'docker' and args[:1] == ['compose'])) and 'down' in args \
+            and any(a in ('-v', '--volumes') or (a.startswith('-') and not a.startswith('--') and 'v' in a) for a in args):
+        raise Block("compose down with -v removes the volumes, and the data in them.",
+                    "Run `docker compose down` without -v.")
     elif name == 'docker' and ((args[:2] == ['volume', 'prune']) or (args[:2] == ['volume', 'rm'])
                                or (args[:2] == ['system', 'prune'] and '--volumes' in args)):
         raise Block("This removes docker volumes, and the data in them.", "List them with `docker volume ls` first.")
@@ -618,6 +735,7 @@ def scan(text, cwd, depth=0):
         return
     spend(text)
     if depth == 0:
+        text = expand_dollar_quotes(text)
         blind_check(text, cwd)      # the whole text, here-documents included, quotes ignored
     text, bodies = normalize(text)
     for kinds, body, quoted in bodies:
@@ -652,8 +770,10 @@ def scan(text, cwd, depth=0):
             raise Block(f"the guard could not read this command fully, and it contains `{m}`.",
                         "Fix the quoting, or run the destructive part as its own command.")
         tokens = []
+    cur = cwd
     for cmd in split_commands(tokens):
-        check_simple(cmd, cwd, text, depth)
+        check_simple(cmd, cur, text, depth)
+        cur = follow_cd(cmd, cur)
     # command substitutions on the command line are commands too
     for inner in substitutions(text):
         scan(inner, cwd, depth + 1)
@@ -693,6 +813,7 @@ def main():
         return 0
     command = (data.get('tool_input') or {}).get('command') or ''
     cwd = data.get('cwd') or os.getcwd()
+    ROOT['path'] = cwd
     try:
         try:
             deadline(MAX_SECONDS)

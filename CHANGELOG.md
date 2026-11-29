@@ -4,7 +4,7 @@
 
 ### Added
 
-- `destroy-guard` hook, on by default. Stops a recursive delete of the home folder, the project folder or a path outside the project, a hard git reset or `checkout .` over uncommitted work, `git clean -f`, `git stash drop`, a forced push, dropped databases and tables, `terraform destroy` and similar. Deleting a build folder inside the project passes. Off switch: `GMOS_DESTROY_GUARD=0`. 171 test cases.
+- `destroy-guard` hook, on by default. Stops a recursive delete of the home folder, the project folder or a path outside the project, a hard git reset or `checkout .` over uncommitted work, `git clean -f`, `git stash drop`, a forced push, dropped databases and tables, `terraform destroy` and similar. Deleting a build folder inside the project passes. Off switch: `GMOS_DESTROY_GUARD=0`. 197 test cases.
 - Session state: `state-save` keeps the first request, the latest requests, the open to-dos, the edited files and the end of the last reply before compaction and at session end. `state-restore` gives them back at the next session start in the same folder. No model call, local files only. Off switch: `GMOS_STATE=0`. 33 test cases.
 
 - Installable as a Claude Code plugin (`.claude-plugin/`, `hooks/hooks.json`), next to `install.sh`.
