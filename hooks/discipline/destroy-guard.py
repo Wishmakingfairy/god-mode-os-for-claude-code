@@ -95,8 +95,7 @@ def split_commands(tokens):
     for t in tokens:
         # shlex hands back a run of control characters as one token, for example ');'
         if t in ('{', '}') or (t and all(c in ';&|()' for c in t)):
-            if cur:
-                out.append((cur, t))
+            out.append((cur, t))        # cur may be empty: the operator still counts
             cur = []
         else:
             cur.append(t)
@@ -113,22 +112,54 @@ ALSO_IN = {'folders': []}
 MAX_FOLDERS = 8
 
 
-def after_cd(cmd, joiner, cur, also):
-    """(current folder, other possible folders) after this command.
-    A cd is applied to every folder the shell may be in. Unless it is joined to the next
-    command by '&&', it may also have failed, so the folders from before stay possible.
-    When there are too many possibilities the folder counts as unknown."""
-    before = [cur] + [f for f in also if f != cur]
-    moved = [follow_cd(cmd, f) for f in before]
-    if moved == before:
-        return cur, also
-    after = []
-    for f in moved + ([] if joiner == '&&' else before):
-        if f not in after:
-            after.append(f)
-    if len(after) > MAX_FOLDERS:
-        return None, []
-    return after[0], after[1:]
+class Folders:
+    """The folders the shell may be in while a command line runs.
+
+    - A cd is applied to every folder in the list.
+    - A cd may fail. Then the next command still runs, in the old folder, unless the two are
+      joined by '&&'. With '&&' the old folders are only set aside: after the next ';', '||',
+      '|', '&' or line break they are possible again, because that part runs either way.
+    - A cd inside ( ... ) or $( ... ) does not last beyond the closing bracket.
+    - Too many possibilities count as unknown (None), which stops a relative recursive delete.
+    """
+
+    def __init__(self, cwd):
+        self.now = [cwd]
+        self.aside = []         # old folders set aside by '&&'
+        self.chained = False    # the command about to run is joined to the one before by '&&'
+        self.saved = []         # states at each open bracket
+
+    def before_command(self):
+        if not self.chained and self.aside:
+            for f in self.aside:
+                if f not in self.now:
+                    self.now.append(f)
+            self.aside = []
+            if len(self.now) > MAX_FOLDERS:
+                self.now = [None]
+        return self.now
+
+    def after_command(self, cmd, joiner):
+        core = ''.join(c for c in joiner if c not in '(){} \t')
+        if cmd:
+            moved = []
+            for f in self.now:
+                g = follow_cd(cmd, f)
+                if g not in moved:
+                    moved.append(g)
+            if moved != self.now:
+                if core == '&&':
+                    self.aside += [f for f in self.now if f not in moved and f not in self.aside]
+                else:
+                    moved += [f for f in self.now if f not in moved]
+                self.now = moved if len(moved) <= MAX_FOLDERS else [None]
+        for c in joiner:
+            if c == '(':
+                self.saved.append((list(self.now), list(self.aside)))
+            elif c == ')' and self.saved:
+                self.now, self.aside = self.saved.pop()
+        if core:
+            self.chained = core == '&&'
 
 
 def tokenize(text):
@@ -364,16 +395,17 @@ def blind_check(text, cwd):
     only text, for example inside a quoted here-document. Text that mentions such a command
     in the middle of a sentence passes, because a piece is checked by its first word."""
     plain = text.replace('\\\n', '').replace('\\', '').replace('"', '').replace("'", '')
-    cur, also = cwd, []
+    where = Folders(cwd)
     parts = re.split(r'([;&|\n(){}`]+)', plain)
     for k in range(0, len(parts), 2):
         words = parts[k].replace('$', ' $').split()
         words = [w for w in words if w != '$']
+        joiner = parts[k + 1].replace('\n', ';') if k + 1 < len(parts) else ''
         if words:
-            ALSO_IN['folders'] = also
-            check_simple(words, cur, text, 0, blind=True)
-            joiner = parts[k + 1].strip() if k + 1 < len(parts) else ''
-            cur, also = after_cd(words, joiner, cur, also)
+            now = where.before_command()
+            ALSO_IN['folders'] = now[1:]
+            check_simple(words, now[0], text, 0, blind=True)
+        where.after_command(words, joiner)
     ALSO_IN['folders'] = []
 
 
@@ -544,7 +576,8 @@ def follow_cd(cmd, cur):
     bare = not t.startswith(('/', './', '../', '~')) and t not in ('.', '..')
     if bare and (os.environ.get('CDPATH') or ROOT.get('cdpath')):
         return None         # with CDPATH set, a bare name may lead somewhere else
-    if bare and (cur is None or not os.path.isdir(os.path.join(cur, t))):
+    if not os.path.isabs(t) and not t.startswith('~') and \
+            (cur is None or not os.path.isdir(os.path.join(cur, t))):
         return None         # no such folder here: the cd fails, or leads elsewhere
     if t == '~' or t.startswith('~/'):
         t = HOME + t[1:]
@@ -816,11 +849,13 @@ def scan(text, cwd, depth=0):
             raise Block(f"the guard could not read this command fully, and it contains `{m}`.",
                         "Fix the quoting, or run the destructive part as its own command.")
         tokens = []
-    cur, also = cwd, []
+    where = Folders(cwd)
     for cmd, joiner in split_commands(tokens):
-        ALSO_IN['folders'] = also
-        check_simple(cmd, cur, text, depth)
-        cur, also = after_cd(cmd, joiner, cur, also)
+        if cmd:
+            now = where.before_command()
+            ALSO_IN['folders'] = now[1:]
+            check_simple(cmd, now[0], text, depth)
+        where.after_command(cmd, joiner)
     ALSO_IN['folders'] = []
     # command substitutions on the command line are commands too
     for inner in substitutions(text):
