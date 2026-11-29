@@ -45,6 +45,7 @@ class TooComplex(Exception):
 
 # A hook that runs out of time lets the command through. So the guard gives itself a fixed
 # amount of work and decides before that runs out.
+MAX_SECONDS = 5         # the plugin gives this hook 15 seconds
 MAX_SCANS = 300
 MAX_CHARS = 600000
 MAX_SUBSTITUTIONS = 80
@@ -258,9 +259,34 @@ def substitutions(text):
     return found
 
 
-# Quoting the guard cannot read reliably: a quote inside ${ }, or a $'...' string.
-# Also a quote inside $( ) or backticks: the inside starts a quoting context of its own.
-AMBIGUOUS_QUOTING = re.compile(r"""\$\{[^}]*['"]|\$['"]|\$\([^)]*['"]|`[^`]*['"]""")
+def unclear_quoting(text):
+    """True when the text holds quoting the guard cannot read reliably: a $'...' or $"..."
+    string, or a quote inside ${ }, $( ) or backticks (the inside starts a quoting context of
+    its own). One pass over the text, no backtracking."""
+    inside = 0          # how many ${ or $( are open
+    tick = False        # inside backticks
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '\\':
+            i += 2
+            continue
+        if c == '$' and i + 1 < n:
+            d = text[i + 1]
+            if d in '\'"':
+                return True
+            if d in '{(':
+                inside += 1
+                i += 2
+                continue
+        elif c in '})' and inside:
+            inside -= 1
+        elif c == '`':
+            tick = not tick
+        elif c in '\'"' and (inside or tick):
+            return True
+        i += 1
+    return False
 
 
 def blind_check(text, cwd):
@@ -314,11 +340,21 @@ def heredoc_kind(line):
     return kinds
 
 
-# Used only when a command cannot be read: a rough check that errs on the side of stopping.
+# The fallback for a command the guard cannot check in full (unbalanced quotes, out of budget,
+# an error of its own). It names every kind of command the real rules stop, so that falling
+# back never means knowing less. Every gap is bounded, so it runs in linear time.
+_GAP = r'[^\n;|&]{0,200}'
 ROUGH = re.compile(
-    r'\brm\s+(-\S+\s+)*-\S*[rR]|\bgit\b.*\b(reset\s+--hard|clean\s+-\S*f|stash\s+(drop|clear))'
-    r'|\bgit\b.*\bpush\b.*(\s--force(\s|$)|\s-f(\s|$))|\bdrop\s+(database|schema|table)\b|\btruncate\s+table\b'
-    r'|\bdropdb\b|\b(terraform|tofu)\s+(destroy|apply\s.*-destroy)|\bmkfs|\bdd\b.*\bof=/dev/', re.I)
+    r'\brm\s+(?:-\S{1,40}\s+){0,8}-\S{0,40}[rR]'
+    r'|\bfind\b' + _GAP + r'(?:-delete\b|-exec\s+\S{0,40}\brm\b)'
+    r'|\bgit\b' + _GAP + r'\b(?:reset\s+--hard|clean\s+-\S{0,10}f|stash\s+(?:drop|clear)|checkout\s+(?:-f\b|--force\b|(?:--\s+)?\.)|restore\s+\.)'
+    r'|\bgit\b' + _GAP + r'\bpush\b' + _GAP + r'(?:\s--force(?:\s|$)|\s-\S{0,10}f\S{0,10}(?:\s|$)|\s\+\S)'
+    r'|\bdrop\s+(?:database|schema|table)\b|\btruncate\s+(?:table\s+)?\w|\bdelete\s+from\b|\bdropdb\b'
+    r'|\bsupabase\s+db\s+reset\b|\bprisma\s+migrate\s+reset\b|\bdb:(?:drop|reset|purge)'
+    r'|\b(?:terraform|tofu)\s+(?:destroy|apply\s' + _GAP + r'-destroy)'
+    r'|\bdocker\s+(?:volume\s+(?:prune|rm)|system\s+prune)\b|\bkubectl\s+delete\s+(?:namespaces?|ns)\b'
+    r'|\baws\s+s3\s+(?:rb|rm)\b|\bmkfs|\bdd\b' + _GAP + r'\bof=/dev/|\bdiskutil\s+(?:erase|partition|zero|secureerase)',
+    re.I)
 
 
 def strip_prefix(cmd):
@@ -542,8 +578,14 @@ def scan(text, cwd, depth=0):
     if depth > 4 or not text.strip():
         return
     spend(text)
-    if depth == 0 and AMBIGUOUS_QUOTING.search(text):
+    if unclear_quoting(text):
+        # at every depth: the quote-blind reading with the full rules, and the fallback
+        # pattern behind it, because the blind reading goes by the first word of each piece
         blind_check(text, cwd)
+        m = ROUGH.search(text)
+        if m and depth == 0:
+            raise Block(f"this command uses quoting the guard cannot read reliably, and it contains `{m.group(0).strip()[:40]}`.",
+                        "Run the destructive part as its own plain command, or let the user run it.")
     text, bodies = normalize(text)
     for kinds, body, quoted in bodies:
         # Only a body that is fed to a shell is read as commands.
@@ -583,6 +625,20 @@ def scan(text, cwd, depth=0):
         scan(inner, cwd, depth + 1)
 
 
+def deadline(seconds):
+    """Raise TooComplex after this many seconds (0 = switch the timer off). Where the system
+    has no such timer the work budget alone applies."""
+    try:
+        import signal
+
+        def out_of_time(signum, frame):
+            raise TooComplex()
+        signal.signal(signal.SIGALRM, out_of_time)
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+    except Exception:
+        pass
+
+
 def log(reason):
     try:
         os.makedirs(os.path.dirname(EVENT_LOG), exist_ok=True)
@@ -605,12 +661,16 @@ def main():
     cwd = data.get('cwd') or os.getcwd()
     try:
         try:
+            deadline(MAX_SECONDS)
             scan(command, cwd)
+            deadline(0)
         except Block:
+            deadline(0)
             raise
         except Exception as e:
-            # Out of budget, or an error inside the guard. Do not let the command through
-            # unseen when it holds a destructive word.
+            # Out of budget or out of time, or an error inside the guard. Do not let the
+            # command through unseen when it holds a destructive word.
+            deadline(0)
             m = ROUGH.search(command) or CODE_DESTROY.search(command)
             if m:
                 why = ('is too long or too nested for the guard to check in full'
