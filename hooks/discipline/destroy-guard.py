@@ -154,6 +154,7 @@ class Folders:
         self.vars = {}          # shell variables this command line sets (see note_variables)
         self.before = None      # the command just before, and how it is joined to the next
         self.pending = None     # NAME=$( was seen; waiting for the command inside
+        self.closing = None     # NAME=$(mktemp ...) was seen; waiting for what follows the bracket
 
     def feeder(self):
         """The command whose output is piped into the one about to run, or None."""
@@ -173,6 +174,11 @@ class Folders:
 
     def after_command(self, cmd, joiner):
         core = ''.join(c for c in joiner if c not in '(){} \t')
+        if self.closing:
+            name, was_sure = self.closing
+            self.closing = None
+            if not cmd and core and was_sure:           # the bracket was followed by an operator
+                self.vars[name] = [TEMP_MARK]
         if cmd:
             moved = []
             core_after = ''.join(c for c in joiner if c not in '(){} \t')
@@ -184,9 +190,16 @@ class Folders:
                 self.vars[m.group(1)] = None
             elif self.pending and os.path.basename(cmd[0]) == 'mktemp' and joiner.strip().startswith(')') \
                     and all(re.match(r'^[-\w./=]+$', w) for w in cmd[1:]):
+                # NAME=$(mktemp -d) counts only when the bracket ends the command: an operator
+                # must follow it. Text attached after the bracket (NAME=$(mktemp -d)/../..) or
+                # another command word (NAME=$(mktemp -d) rm ...) makes the value unknown.
                 name, was_sure = self.pending
-                self.vars[name] = [TEMP_MARK] if was_sure else None
                 self.pending = None
+                if core_after:
+                    self.vars[name] = [TEMP_MARK] if was_sure else None
+                else:
+                    self.vars[name] = None
+                    self.closing = (name, was_sure)     # decided by what comes next
             else:
                 self.pending = None
                 note_variables(cmd, self.vars, sure)

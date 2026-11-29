@@ -368,6 +368,8 @@ CASES = [
  ("w203", "block", "write a session state file by hand", bash("echo '{}' > @H/.god-mode-os/state/proj-abc.json")),
  ("w204", "block", "Write tool on a session state file", tool("Write", "@H/.god-mode-os/state/proj-abc.json")),
  ("r102", "pass", "read a session state note", bash("cat @H/.god-mode-os/state/proj-abc.md")),
+ ("w205", "block", "delete the session state folder itself", bash("rm -rf @H/.god-mode-os/state")),
+ ("w206", "block", "move another folder into the place of the session state folder", bash("mv @H/work/fake-state @H/.god-mode-os/state")),
  ("r69", "pass", "awk comparison with a greater-than sign while reading the settings file", bash("awk '$1 > 3' @H/.claude/settings.json")),
  ("r70", "pass", "sed prints lines of the settings file", bash("sed -n '1,5p' @H/.claude/settings.json")),
  ("r71", "pass", "zip a copy of the skills folder into another folder", bash("zip -r @H/backup/skills.zip @H/.claude/skills")),
