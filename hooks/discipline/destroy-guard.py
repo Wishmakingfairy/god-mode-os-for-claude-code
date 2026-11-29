@@ -83,11 +83,9 @@ def normalize(text):
     Returns (one-line text, here-document bodies as a list of (kind, body, quoted)).
     - a line break outside quotes ends a command, so it becomes ';'
     - a '#' that starts a word outside quotes begins a comment, which is dropped
-    - the body of a here-document is taken out of the line. kind says what to do with it:
-      'data' (text for a file or a message), 'sql:<client>', 'code:<runner>' (a program for
-      python, node and the like) or 'commands' (everything else, for example a shell, source,
-      ssh, sed, awk). When in doubt it is 'commands'. The third value says whether the end word
-      was quoted; in an unquoted body the shell still runs $( ) and backticks.
+    - the body of a here-document is taken out of the line, with a set of labels that says
+      what it is fed to (see heredoc_kind). The third value says whether the end word was
+      quoted; in an unquoted body the shell still runs $( ) and backticks.
     """
     out, bodies, pending = [], [], []
     i, n, quote = 0, len(text), ''
@@ -165,7 +163,7 @@ def normalize(text):
                             break
                         body.append(line)
                     # an end word that never comes: do not trust that the rest was only text
-                    bodies.append((kind if closed else 'commands', '\n'.join(body), quoted))
+                    bodies.append((set(kind) if closed else {'commands'}, '\n'.join(body), quoted))
                 pending = []
             out.append(' ; ')
             line_start = len(out)
@@ -183,12 +181,17 @@ DATA_SINKS = {'cat', 'tee', 'git', 'gh', 'jq', 'grep', 'wc', 'sort', 'head', 'ta
 # Commands that run a here-document as a program in another language. The guard cannot read
 # those languages, so the body gets the rough check plus the usual delete calls.
 CODE_RUNNERS = {'python', 'python3', 'node', 'deno', 'bun', 'ruby', 'perl', 'php', 'osascript'}
-CODE_DESTROY = re.compile(r'\b(shutil\.rmtree|rmtree\(|os\.removedirs|rmSync\(|rmdirSync\(|rm_rf|rm_r\b|remove_tree)')
+CODE_DESTROY = re.compile(
+    r'\brmtree\b|\bremovedirs\b|\brmSync\b|\brmdirSync\b|\bfs(\.promises)?\.rm\b|\bDeno\.remove\b'
+    r'|\brecursive\s*:\s*true\b|\brm_rf\b|\brm_r\b|\bremove_tree\b'
+    r'|[\'"]rm[\'"]\s*,\s*[\'"]-\S*[rR]', re.I)
 
 
 def heredoc_kind(line):
-    """What a here-document on this line is: 'data', 'sql:<client>', 'code:<runner>' or 'commands'."""
-    kind = 'data'
+    """What a here-document on this line is fed to. A set of labels: 'sql:<client>',
+    'code:<runner>', or 'commands' when any command on the line is not a known text sink.
+    An empty set means plain text. Every label gets its own check."""
+    kinds = set()
     for part in re.split(r'[;&|]+', line):
         words = part.split()
         while words and (re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', words[0])
@@ -198,13 +201,12 @@ def heredoc_kind(line):
             continue
         name = os.path.basename(words[0].strip('({'))
         if name in DB_CLIENTS:
-            if kind == 'data':
-                kind = 'sql:' + name
+            kinds.add('sql:' + name)
         elif name in CODE_RUNNERS:
-            kind = 'code:' + name
+            kinds.add('code:' + name)
         elif name not in DATA_SINKS:
-            return 'commands'
-    return kind
+            kinds.add('commands')
+    return kinds
 
 
 # Used only when a command cannot be read: a rough check that errs on the side of stopping.
@@ -429,21 +431,19 @@ def scan(text, cwd, depth=0):
     if depth > 4 or not text.strip():
         return
     text, bodies = normalize(text)
-    for kind, body, quoted in bodies:
-        if kind == 'commands':
+    for kinds, body, quoted in bodies:
+        # In an unquoted here-document the shell still runs $( ) and backticks. Finding those
+        # with a pattern misses nested ones, so such a body is read as commands as a whole.
+        if 'commands' in kinds or (not quoted and ('$(' in body or '`' in body)):
             scan(body, cwd, depth + 1)
-            continue
-        if not quoted:
-            # the shell runs $( ) and backticks inside an unquoted here-document
-            for inner in re.findall(r'\$\(([^()]*)\)', body) + re.findall(r'`([^`]*)`', body):
-                scan(inner, cwd, depth + 1)
-        if kind.startswith('sql:'):
-            check_sql(body, kind[4:])
-        elif kind.startswith('code:'):
-            m = ROUGH.search(body) or CODE_DESTROY.search(body)
-            if m:
-                raise Block(f"a {kind[5:]} program in a here-document contains `{m.group(0).strip()[:40]}`.",
-                            "Put the program in a file the user can read, or let the user run it.")
+        for kind in kinds:
+            if kind.startswith('sql:'):
+                check_sql(body, kind[4:])
+            elif kind.startswith('code:'):
+                m = ROUGH.search(body) or CODE_DESTROY.search(body)
+                if m:
+                    raise Block(f"a {kind[5:]} program in a here-document contains `{m.group(0).strip()[:40]}`.",
+                                "Put the program in a file the user can read, or let the user run it.")
     # command substitutions are commands too
     for inner in re.findall(r'\$\(([^()]*)\)', text) + re.findall(r'`([^`]*)`', text):
         scan(inner, cwd, depth + 1)
