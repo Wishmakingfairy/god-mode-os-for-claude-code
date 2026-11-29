@@ -124,6 +124,19 @@ install_discipline() {
     if link_hook "$GMOS_REPO/hooks/discipline/dash-guard.py"; then
         register_hook "PreToolUse" "$CC_HOOKS_DIR/dash-guard.py" python3
     fi
+    # Stops destructive shell commands (recursive delete of home or project, hard reset over
+    # unsaved work, dropped databases). On by default; GMOS_DESTROY_GUARD=0 turns it off.
+    if link_hook "$GMOS_REPO/hooks/discipline/destroy-guard.py"; then
+        register_hook "PreToolUse" "$CC_HOOKS_DIR/destroy-guard.py" python3
+    fi
+    # Session state: saved before compaction and at session end, given back at session start.
+    if link_hook "$GMOS_REPO/hooks/memory/state-save.py"; then
+        register_hook "PreCompact" "$CC_HOOKS_DIR/state-save.py" python3
+        register_hook "SessionEnd" "$CC_HOOKS_DIR/state-save.py" python3
+    fi
+    if link_hook "$GMOS_REPO/hooks/memory/state-restore.py"; then
+        register_hook "SessionStart" "$CC_HOOKS_DIR/state-restore.py" python3
+    fi
     link_hook "$GMOS_REPO/hooks/discipline/discipline-toggle.sh" || true
 
     if link_hook "$GMOS_REPO/hooks/capability-manifest.sh"; then

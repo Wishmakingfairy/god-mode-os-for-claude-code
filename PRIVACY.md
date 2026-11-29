@@ -10,6 +10,8 @@ is simple: **by default it makes no external network calls and sends your data n
 | Discipline hooks (install-guard, stop-validator, folder-law, session-retro) | Inspect your own session locally and block rule violations | None |
 | Local skill router (pgvector + Ollama) | Routes prompts to skills on your machine | Localhost only (Postgres + Ollama) |
 | capability-manifest | Lists your installed skills/MCPs/plugins at session start | None (reads local files) |
+| destroy-guard | Reads a shell command before it runs and stops the destructive ones | None |
+| Session state (state-save, state-restore) | Keeps the thread of a session in `~/.god-mode-os/state/` and gives it back at the next start | None (local files only) |
 | pre-deploy-gate, secret scan (gitleaks) | Scans your repo for committed secrets before deploy | None (fully local) |
 
 ## The only two things that can touch the network (both opt-in, both off by default)
@@ -30,6 +32,14 @@ is simple: **by default it makes no external network calls and sends your data n
   service. The only exception is the opt-in `GMOS_RETRO_GEMINI=1` summary above.
 - No destructive operations: hooks fail open so they never break a session, and writes to
   your `~/.claude` config are blocked unless you explicitly approve them.
+
+## What the session state holds
+
+`state-save` writes two files per project folder into `~/.god-mode-os/state/`: your first
+request, your last few requests, the open to-dos, the paths of edited files and the end of the
+last reply. They contain text you typed, so they are created with mode 600 (readable by you
+only) and never inside a project. Delete the folder at any time. `GMOS_STATE=0` turns the
+feature off.
 
 ## Auditing it yourself
 

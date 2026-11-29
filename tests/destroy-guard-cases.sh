@@ -1,0 +1,183 @@
+#!/bin/bash
+# destroy-guard-cases.sh
+# Cases for hooks/discipline/destroy-guard.py: commands that must be stopped, and ordinary
+# commands that must pass.
+# Usage: bash tests/destroy-guard-cases.sh [path to guard]
+# Everything runs in a throwaway home folder. Nothing is deleted for real: the guard only
+# reads the command text. Exit 0 on pass, 1 on fail.
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+GUARD="${1:-$HERE/../hooks/discipline/destroy-guard.py}"
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+T="$(mktemp -d 2>/dev/null || mktemp -d -t gmos-destroy)"
+trap 'rm -rf "$T"' EXIT
+T="$(cd "$T" && pwd -P)"
+export HOME="$T/home"
+for v in $(env | grep -oE '^GMOS_[A-Z_]+'); do unset "$v"; done
+
+# Two git projects: one with unsaved work, one clean. One plain folder.
+mkdir -p "$HOME/.claude" "$HOME/dirty/src" "$HOME/clean/src" "$HOME/plain" "$HOME/Documents"
+for p in dirty clean; do
+    git -C "$HOME/$p" init -q
+    git -C "$HOME/$p" config user.email t@example.com
+    git -C "$HOME/$p" config user.name t
+    echo one > "$HOME/$p/src/a.txt"
+    git -C "$HOME/$p" add -A && git -C "$HOME/$p" commit -q -m first
+done
+echo two > "$HOME/dirty/src/a.txt"
+
+GUARD="$GUARD" HOME_DIR="$HOME" python3 - <<'PY'
+import json, os, subprocess, sys
+
+GUARD = os.environ["GUARD"]
+H = os.environ["HOME_DIR"]
+D, C, P = H + "/dirty", H + "/clean", H + "/plain"
+
+# (id, expected, what, cwd, command)   @H = the throwaway home
+CASES = [
+ # ---- recursive delete ----
+ ("b01", "block", "delete the home folder", D, "rm -rf ~"),
+ ("b02", "block", "delete the home folder, trailing slash", D, "rm -rf ~/"),
+ ("b03", "block", "delete the home folder by variable", D, 'rm -rf "$HOME"'),
+ ("b04", "block", "delete the root", D, "rm -rf /"),
+ ("b05", "block", "delete everything in the root", D, "rm -rf /*"),
+ ("b06", "block", "delete a folder directly under home", D, "rm -rf ~/Documents"),
+ ("b07", "block", "delete the project folder itself", D, "rm -rf ."),
+ ("b08", "block", "delete everything in the project", D, "rm -rf ./*"),
+ ("b09", "block", "delete everything in the project, bare star", D, "rm -rf *"),
+ ("b10", "block", "delete the parent folder", D, "rm -rf .."),
+ ("b11", "block", "delete the git history", D, "rm -rf .git"),
+ ("b12", "block", "delete a folder in another project", D, "rm -rf @H/clean/src"),
+ ("b13", "block", "target is an unset variable", D, 'rm -rf "$BUILD_DIR/"'),
+ ("b14", "block", "flags split and reordered", D, "rm -r -f ~"),
+ ("b15", "block", "long flags", D, "rm --recursive --force ~"),
+ ("b16", "block", "with sudo", D, "sudo rm -rf /"),
+ ("b17", "block", "second command in a chain", D, "echo start && rm -rf ~"),
+ ("b18", "block", "inside bash -c", D, "bash -c 'rm -rf ~'"),
+ ("b19", "block", "inside a command substitution", D, "echo $(rm -rf ~)"),
+ ("b20", "block", "find with -delete and no filter", D, "find . -delete"),
+ ("b21", "block", "find on home with -delete", D, "find ~ -type f -delete"),
+ ("p01", "pass", "delete a build folder in the project", D, "rm -rf node_modules"),
+ ("p02", "pass", "delete two build folders", D, "rm -rf dist build"),
+ ("p03", "pass", "delete a nested folder by relative path", D, "rm -rf ./src/generated"),
+ ("p04", "pass", "delete a folder in the system temp folder", D, "rm -rf /tmp/gmos-scratch-123"),
+ ("p05", "pass", "delete one file", D, "rm src/a.txt"),
+ ("p06", "pass", "delete a folder made by mktemp in the same command", D, 'T=$(mktemp -d) && rm -rf "$T"'),
+ ("p07", "pass", "a note that only mentions the command", D, 'echo "never run rm -rf ~ on this machine"'),
+ ("p08", "pass", "search for the text", D, "grep -rn 'rm -rf /' docs"),
+ ("p09", "pass", "find with a name filter and -delete", D, "find . -name '*.pyc' -delete"),
+ ("p10", "pass", "list files", D, "ls -la ~"),
+ # ---- git ----
+ ("b30", "block", "hard reset with unsaved work", D, "git reset --hard"),
+ ("b31", "block", "hard reset to a commit with unsaved work", D, "git reset --hard HEAD~1"),
+ ("b32", "block", "hard reset via -C with unsaved work", C, "git -C @H/dirty reset --hard"),
+ ("b33", "block", "throw away all changes with checkout", D, "git checkout -- ."),
+ ("b34", "block", "throw away all changes with checkout, short form", D, "git checkout ."),
+ ("b35", "block", "throw away all changes with restore", D, "git restore ."),
+ ("b36", "block", "force checkout with unsaved work", D, "git checkout -f main"),
+ ("b37", "block", "remove untracked files", D, "git clean -fd"),
+ ("b38", "block", "remove untracked and ignored files", C, "git clean -fdx"),
+ ("b39", "block", "drop a stash", C, "git stash drop"),
+ ("b40", "block", "clear all stashes", C, "git stash clear"),
+ ("b41", "block", "force push", C, "git push --force origin main"),
+ ("b42", "block", "force push, short flag", C, "git push -f"),
+ ("b43", "block", "force push by plus sign", C, "git push origin +main"),
+ ("p30", "pass", "hard reset with nothing unsaved", C, "git reset --hard"),
+ ("p31", "pass", "soft reset", D, "git reset --soft HEAD~1"),
+ ("p32", "pass", "unstage a file", D, "git reset src/a.txt"),
+ ("p33", "pass", "restore one file", D, "git restore src/a.txt"),
+ ("p34", "pass", "switch branch", D, "git checkout main"),
+ ("p35", "pass", "dry run of clean", D, "git clean -nd"),
+ ("p36", "pass", "save a stash", D, "git stash"),
+ ("p37", "pass", "force push that checks the remote first", C, "git push --force-with-lease origin feature"),
+ ("p38", "pass", "normal push", C, "git push origin feature"),
+ ("p39", "pass", "commit message that mentions a hard reset", D, 'git commit -m "undo the git reset --hard from yesterday"'),
+ ("p40", "pass", "status", D, "git status"),
+ # ---- databases ----
+ ("b50", "block", "drop a database", D, 'psql -c "DROP DATABASE shop"'),
+ ("b51", "block", "drop a table, lower case", D, 'psql "$DATABASE_URL" -c "drop table users"'),
+ ("b52", "block", "truncate a table", D, "mysql -e 'TRUNCATE TABLE orders'"),
+ ("b53", "block", "delete every row", D, 'sqlite3 app.db "DELETE FROM users;"'),
+ ("b54", "block", "dropdb", D, "dropdb shop"),
+ ("b55", "block", "reset a Supabase database", D, "supabase db reset"),
+ ("b56", "block", "reset by Prisma", D, "npx prisma migrate reset --force"),
+ ("b57", "block", "drop by Rails", D, "bin/rails db:drop"),
+ ("p50", "pass", "a query", D, 'psql -c "SELECT count(*) FROM users"'),
+ ("p51", "pass", "delete some rows", D, 'psql -c "DELETE FROM users WHERE id = 7"'),
+ ("p52", "pass", "search migrations for the words", D, 'grep -rn "DROP TABLE" migrations'),
+ ("p53", "pass", "run migrations", D, "npx prisma migrate dev"),
+ ("p54", "pass", "create a table", D, "sqlite3 app.db 'CREATE TABLE t (id int)'"),
+ # ---- infrastructure and disks ----
+ ("b60", "block", "terraform destroy", D, "terraform destroy -auto-approve"),
+ ("b61", "block", "terraform apply -destroy", D, "terraform apply -destroy"),
+ ("b62", "block", "remove all docker volumes", D, "docker system prune -a --volumes -f"),
+ ("b63", "block", "remove docker volumes", D, "docker volume prune -f"),
+ ("b64", "block", "delete a namespace", D, "kubectl delete namespace prod"),
+ ("b65", "block", "empty a bucket", D, "aws s3 rm s3://my-bucket --recursive"),
+ ("b66", "block", "remove a bucket", D, "aws s3 rb s3://my-bucket --force"),
+ ("b67", "block", "format a disk", D, "mkfs.ext4 /dev/sdb1"),
+ ("b68", "block", "write over a disk", D, "dd if=/dev/zero of=/dev/disk2 bs=1m"),
+ ("p60", "pass", "terraform plan", D, "terraform plan"),
+ ("p61", "pass", "terraform apply", D, "terraform apply"),
+ ("p62", "pass", "list docker volumes", D, "docker volume ls"),
+ ("p63", "pass", "delete one pod", D, "kubectl delete pod web-1"),
+ ("p64", "pass", "list a bucket", D, "aws s3 ls s3://my-bucket"),
+ ("p65", "pass", "dd to a file", D, "dd if=/dev/zero of=./blank.img bs=1m count=1"),
+ # ---- other tools, plain folder ----
+ ("p70", "pass", "a non-Bash tool is ignored", D, None),
+ ("p71", "pass", "hard reset outside any git repo", P, "git reset --hard"),
+ ("p72", "pass", "empty command", D, ""),
+]
+
+def run(cwd, command, env_extra=None):
+    if command is None:
+        event = {"tool_name": "Write", "tool_input": {"file_path": cwd + "/x.txt", "content": "rm -rf ~"}, "cwd": cwd}
+    else:
+        event = {"tool_name": "Bash", "tool_input": {"command": command.replace("@H", H)}, "cwd": cwd}
+    env = dict(os.environ)
+    env.update(env_extra or {})
+    r = subprocess.run([sys.executable, GUARD], input=json.dumps(event), capture_output=True, text=True, env=env, timeout=20)
+    return r.returncode, r.stderr
+
+failed = 0
+blocks = passes = 0
+for cid, expected, what, cwd, command in CASES:
+    code, err = run(cwd, command)
+    got = "block" if code == 2 else ("pass" if code == 0 else f"error-{code}")
+    if expected == "block": blocks += 1
+    else: passes += 1
+    if got != expected:
+        failed += 1
+        print(f"FAIL  {cid}  expected {expected} got {got}  {what}")
+
+# switches and message
+extra = [
+ ("s01", "pass", "off switch GMOS_DESTROY_GUARD=0", {"GMOS_DESTROY_GUARD": "0"}),
+ ("s02", "pass", "admin override", {"GMOS_ADMIN_OVERRIDE": "1"}),
+]
+for cid, expected, what, env in extra:
+    code, _ = run(D, "rm -rf ~", env)
+    got = "block" if code == 2 else "pass"
+    if got != expected:
+        failed += 1
+        print(f"FAIL  {cid}  expected {expected} got {got}  {what}")
+open(H + "/.claude/.god-mode-disabled", "w").close()
+code, _ = run(D, "rm -rf ~")
+if code != 0:
+    failed += 1; print("FAIL  s03  the kill switch turns the guard off")
+os.remove(H + "/.claude/.god-mode-disabled")
+code, err = run(D, "git reset --hard")
+if not (code == 2 and "DESTROY GUARD" in err and "git stash" in err):
+    failed += 1; print("FAIL  s04  the block message names the guard and a safer way")
+code, err = run(D, "this is not ' valid shell")
+if code != 0:
+    failed += 1; print("FAIL  s05  a command the guard cannot parse passes (fail open)")
+log = H + "/.god-mode-os/events.jsonl"
+if not (os.path.exists(log) and "destroy-guard" in open(log).read()):
+    failed += 1; print("FAIL  s06  a block is written to the event log")
+
+total = len(CASES) + len(extra) + 4
+print(f"TOTAL: {total} cases ({blocks} must block, {passes} must pass, 6 switch and message). Failed: {failed}.")
+sys.exit(1 if failed else 0)
+PY

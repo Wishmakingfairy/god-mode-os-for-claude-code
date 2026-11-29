@@ -32,7 +32,7 @@ MODE="${1:---keep-data}"
 
 echo "==> Removing god-mode-os symlinks from $CC_HOOKS_DIR"
 REMOVED_CMDS=()
-for f in install-guard.sh folder-law-reminder.sh stop-validator.sh session-retro.sh discipline-toggle.sh context-router.sh capability-manifest.sh push-gate.sh dash-guard.py; do
+for f in install-guard.sh folder-law-reminder.sh stop-validator.sh session-retro.sh discipline-toggle.sh context-router.sh capability-manifest.sh push-gate.sh dash-guard.py destroy-guard.py state-save.py state-restore.py; do
     link="$CC_HOOKS_DIR/$f"
     if [ -L "$link" ] && [[ "$(readlink "$link")" == "$GMOS_REPO"* ]]; then
         # Match the shell-quoted form install.sh registered (handles paths with spaces).

@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+# destroy-guard.py : PreToolUse hook on Bash.
+# Stops the shell commands that cause the losses people report most with coding agents:
+# a recursive delete of the home folder or the whole project, a hard git reset over unsaved
+# work, a dropped database, a destroyed cloud setup.
+#
+# It only fires when there is something to lose:
+#   - rm -r on the root, the home folder, a folder directly under home, the project folder or
+#     its parents, the .git folder, a path outside the project, or a target it cannot resolve
+#   - git reset --hard, checkout ., restore ., checkout -f: only when the work tree has changes
+#   - git clean -f, git stash drop/clear, git push --force (--force-with-lease passes)
+#   - DROP DATABASE/TABLE/SCHEMA, TRUNCATE, DELETE without WHERE, sent through a database client
+#   - terraform destroy, docker volume prune, kubectl delete namespace, aws s3 rb/rm --recursive,
+#     mkfs, dd onto a device
+# Deleting a build folder inside the project, a temp folder, or single files passes.
+#
+# Off switch: GMOS_DESTROY_GUARD=0. Honors the kill switch and GMOS_ADMIN_OVERRIDE=1.
+# It reads words, not intent. A command hidden in a script file, an alias or a variable gets
+# past it. On any internal error it lets the command through (fail open).
+# Exit 0 = allow. Exit 2 + stderr = block.
+import json, os, re, shlex, subprocess, sys, time
+
+HOME = os.path.expanduser('~').rstrip('/') or '/'
+GMOS_HOME = os.environ.get('GMOS_HOME') or os.path.join(HOME, '.god-mode-os')
+KILL_SWITCH = os.environ.get('GMOS_KILL_SWITCH') or os.path.join(HOME, '.claude', '.god-mode-disabled')
+EVENT_LOG = os.environ.get('GMOS_EVENT_LOG') or os.path.join(GMOS_HOME, 'events.jsonl')
+
+TEMP_ROOTS = ('/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp', '/var/folders', '/private/var/folders')
+WRAPPERS = {'sudo', 'command', 'time', 'nohup', 'nice', 'env', 'exec', 'builtin', 'doas'}
+SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
+DB_CLIENTS = {'psql', 'mysql', 'mariadb', 'sqlite3', 'sqlcmd', 'clickhouse-client', 'duckdb', 'cockroach'}
+SQL_DESTROY = re.compile(r'\b(drop\s+(database|schema|table)|truncate(\s+table)?\s+\w)', re.I)
+SQL_DELETE = re.compile(r'\bdelete\s+from\s+[^;]*', re.I)
+
+
+class Block(Exception):
+    def __init__(self, what, safer):
+        self.what, self.safer = what, safer
+
+
+def real(path):
+    try:
+        return os.path.realpath(path)
+    except Exception:
+        return os.path.abspath(path)
+
+
+def inside(path, root):
+    return path == root or path.startswith(root.rstrip('/') + '/')
+
+
+def is_temp(path):
+    """A system temp folder, unless the home folder itself lives there."""
+    return any(inside(path, r) for r in TEMP_ROOTS) and not inside(path, real(HOME))
+
+
+def split_commands(tokens):
+    """Split a token list on shell control operators into simple commands."""
+    out, cur = [], []
+    for t in tokens:
+        if t in (';', '&&', '||', '|', '&', '|&', '(', ')', '{', '}', '\n'):
+            if cur:
+                out.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    if cur:
+        out.append(cur)
+    return out
+
+
+def tokenize(text):
+    lex = shlex.shlex(text, posix=True, punctuation_chars=';&|()')
+    lex.whitespace_split = True
+    lex.commenters = ''
+    return list(lex)
+
+
+def strip_prefix(cmd):
+    """Drop VAR=value assignments and wrappers such as sudo in front of the real command."""
+    i = 0
+    while i < len(cmd):
+        t = cmd[i]
+        if re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', t):
+            i += 1
+        elif os.path.basename(t) in WRAPPERS:
+            i += 1
+            while i < len(cmd) and cmd[i].startswith('-'):
+                i += 1
+        else:
+            break
+    return cmd[i:]
+
+
+def git_dirty(folder):
+    """True when the git work tree at folder has changes. None when it is not a repo or unknown."""
+    try:
+        r = subprocess.run(['git', '-C', folder, 'status', '--porcelain'],
+                           capture_output=True, text=True, timeout=6)
+        if r.returncode != 0:
+            return None
+        return bool(r.stdout.strip())
+    except Exception:
+        return None
+
+
+def check_rm(args, cwd, whole):
+    flags = [a for a in args if a.startswith('-') and a != '--']
+    recursive = any(a in ('--recursive',) or (not a.startswith('--') and re.search(r'[rR]', a)) for a in flags)
+    if not recursive:
+        return
+    targets = [a for a in args if not a.startswith('-')]
+    cwd_real = real(cwd)
+    for raw in targets:
+        t = raw
+        if re.search(r'\$\{?HOME\}?', t):
+            t = re.sub(r'\$\{?HOME\}?', HOME, t)
+        if '$' in t or '`' in t:
+            if 'mktemp' in whole:
+                continue
+            raise Block(f"rm -r on '{raw}': the target holds a variable the guard cannot resolve. "
+                        "If it is empty, this deletes from the root.",
+                        "Print the variable first, then delete the exact path.")
+        if t == '~' or t.startswith('~/'):
+            t = HOME + t[1:]
+        star = t in ('*', '.*', './*', './.*') or t.endswith('/*') or t.endswith('/.*')
+        base = t[:-1].rstrip('/') if star else t.rstrip('/')
+        if star and base in ('', '.'):
+            base = '.'
+        path = real(base if os.path.isabs(base) else os.path.join(cwd, base or '/'))
+        if raw.startswith('/') and base == '':
+            path = '/'
+        label = None
+        if path == '/':
+            label = 'the root folder'
+        elif path == real(HOME):
+            label = 'your home folder'
+        elif os.path.dirname(path) in ('/', real(HOME)) and not is_temp(path):
+            label = f"a top-level folder ({path})"
+        elif inside(cwd_real, path):
+            label = 'the whole project folder' if path == cwd_real else f"a parent of the project ({path})"
+        elif os.path.basename(path) == '.git':
+            label = 'the git history (.git)'
+        elif not inside(path, cwd_real) and not is_temp(path):
+            label = f"a folder outside this project ({path})"
+        if label:
+            raise Block(f"rm -r would delete {label}.",
+                        "Delete the exact sub-folder you mean, or move it to the Trash instead.")
+
+
+def check_find(args, cwd):
+    if '-delete' not in args and not ('-exec' in args and 'rm' in args):
+        return
+    roots = []
+    for a in args:
+        if a.startswith('-') or a in ('(', '!'):
+            break
+        roots.append(a)
+    roots = roots or ['.']
+    filtered = any(a in ('-name', '-iname', '-path', '-ipath', '-regex', '-mtime', '-mmin', '-newer', '-size', '-empty')
+                   for a in args)
+    for r in roots:
+        t = HOME + r[1:] if (r == '~' or r.startswith('~/')) else re.sub(r'\$\{?HOME\}?', HOME, r)
+        path = real(t if os.path.isabs(t) else os.path.join(cwd, t))
+        broad = path in ('/', real(HOME)) or os.path.dirname(path) == '/'
+        if broad or not filtered:
+            raise Block(f"find with a delete on '{r}'" + ('' if filtered else ' and no filter') + '.',
+                        "Run it without the delete first and read the list.")
+
+
+def check_git(args, cwd):
+    folder = cwd
+    i = 0
+    while i < len(args) and args[i].startswith('-'):
+        if args[i] == '-C' and i + 1 < len(args):
+            folder = args[i + 1] if os.path.isabs(args[i + 1]) else os.path.join(cwd, args[i + 1])
+            i += 2
+        elif args[i] in ('-c', '--git-dir', '--work-tree') and i + 1 < len(args):
+            i += 2
+        else:
+            i += 1
+    rest = args[i:]
+    if not rest:
+        return
+    sub, opts = rest[0], rest[1:]
+
+    def lose_if_dirty(what):
+        if git_dirty(folder):
+            raise Block(f"{what} would throw away changes that are not committed.",
+                        "Run `git stash` first (it keeps the changes), or commit them.")
+
+    if sub == 'reset' and '--hard' in opts:
+        lose_if_dirty('git reset --hard')
+    elif sub == 'checkout':
+        if any(o in ('-f', '--force') for o in opts):
+            lose_if_dirty('git checkout --force')
+        paths = opts[opts.index('--') + 1:] if '--' in opts else [o for o in opts if not o.startswith('-')]
+        if any(p in ('.', './', ':/', '*') for p in paths):
+            lose_if_dirty('git checkout .')
+    elif sub == 'restore':
+        if any(o in ('.', './', ':/', '*') for o in opts) and '--staged' not in opts:
+            lose_if_dirty('git restore .')
+    elif sub == 'clean':
+        shorts = ''.join(o[1:] for o in opts if o.startswith('-') and not o.startswith('--'))
+        if ('f' in shorts or '--force' in opts) and 'n' not in shorts and '--dry-run' not in opts:
+            raise Block("git clean -f deletes files git does not track. They cannot be brought back.",
+                        "Run `git clean -nd` first to see the list.")
+    elif sub == 'stash' and opts and opts[0] in ('drop', 'clear'):
+        raise Block(f"git stash {opts[0]} deletes saved work.",
+                    "Run `git stash list` and `git stash show -p` first.")
+    elif sub == 'push':
+        forced = any(o in ('-f', '--force') or (o.startswith('-') and not o.startswith('--') and 'f' in o[1:])
+                     for o in opts)
+        plus = any(o.startswith('+') and len(o) > 1 for o in opts if not o.startswith('-'))
+        if forced or plus:
+            raise Block("A forced push overwrites the history on the remote.",
+                        "Use `git push --force-with-lease`, which refuses when someone else pushed.")
+
+
+def check_sql(text, tool):
+    if SQL_DESTROY.search(text):
+        raise Block(f"{tool} is asked to drop or truncate.", "Take a backup first, and let the user run it.")
+    for m in SQL_DELETE.finditer(text):
+        if not re.search(r'\bwhere\b', m.group(0), re.I):
+            raise Block(f"{tool} is asked to DELETE FROM a table with no WHERE: every row goes.",
+                        "Add a WHERE clause, or take a backup first.")
+
+
+def check_simple(cmd, cwd, whole, depth):
+    cmd = strip_prefix(cmd)
+    if not cmd:
+        return
+    name, args = os.path.basename(cmd[0]), cmd[1:]
+    joined = ' '.join(cmd)
+
+    if name in SHELLS and '-c' in args:
+        k = args.index('-c')
+        if k + 1 < len(args):
+            scan(args[k + 1], cwd, depth + 1)
+        return
+    if name == 'eval' and args:
+        scan(' '.join(args), cwd, depth + 1)
+        return
+    if name in ('npx', 'bunx', 'pnpm', 'yarn', 'bundle', 'uv', 'poetry') and args:
+        rest = [a for a in args if a not in ('exec', 'run', 'dlx', '-y', '--yes')]
+        if rest:
+            check_simple(rest, cwd, whole, depth)
+        return
+
+    if name == 'rm':
+        check_rm(args, cwd, whole)
+    elif name == 'find':
+        check_find(args, cwd)
+    elif name == 'git':
+        check_git(args, cwd)
+    elif name in DB_CLIENTS:
+        check_sql(joined, name)
+    elif name == 'dropdb':
+        raise Block("dropdb deletes a database.", "Take a backup first, and let the user run it.")
+    elif name == 'supabase' and args[:2] == ['db', 'reset']:
+        raise Block("supabase db reset wipes the database.", "Let the user run it.")
+    elif name == 'prisma' and args[:2] == ['migrate', 'reset']:
+        raise Block("prisma migrate reset wipes the database.", "Use `prisma migrate dev`, or let the user run it.")
+    elif name in ('rails', 'rake') and any(re.match(r'^db:(drop|reset|purge)', a) for a in args):
+        raise Block("This Rails task drops the database.", "Let the user run it.")
+    elif name in ('terraform', 'tofu') and (args[:1] == ['destroy'] or (args[:1] == ['apply'] and '-destroy' in args)):
+        raise Block("terraform destroy removes the whole setup, data included.",
+                    "Run `terraform plan -destroy` and show the user the list.")
+    elif name == 'docker' and ((args[:2] == ['volume', 'prune']) or (args[:2] == ['volume', 'rm'])
+                               or (args[:2] == ['system', 'prune'] and '--volumes' in args)):
+        raise Block("This removes docker volumes, and the data in them.", "List them with `docker volume ls` first.")
+    elif name == 'kubectl' and args[:1] == ['delete'] and len(args) > 1 and args[1] in ('namespace', 'namespaces', 'ns'):
+        raise Block("Deleting a namespace removes everything in it.", "Let the user run it.")
+    elif name == 'aws' and args[:2] == ['s3', 'rb']:
+        raise Block("aws s3 rb removes a bucket.", "Let the user run it.")
+    elif name == 'aws' and args[:2] == ['s3', 'rm'] and '--recursive' in args:
+        raise Block("aws s3 rm --recursive empties a bucket or prefix.", "Add --dryrun first and read the list.")
+    elif name.startswith('mkfs'):
+        raise Block("mkfs formats a disk.", "Let the user run it.")
+    elif name == 'dd' and any(a.startswith('of=/dev/') for a in args):
+        raise Block("dd would write over a device.", "Let the user run it.")
+    elif name == 'diskutil' and args[:1] and args[0].lower().startswith(('erase', 'partition', 'zero', 'secureerase')):
+        raise Block("diskutil would erase a disk.", "Let the user run it.")
+
+
+def scan(text, cwd, depth=0):
+    if depth > 4 or not text.strip():
+        return
+    # command substitutions are commands too
+    for inner in re.findall(r'\$\(([^()]*)\)', text) + re.findall(r'`([^`]*)`', text):
+        scan(inner, cwd, depth + 1)
+    for cmd in split_commands(tokenize(text)):
+        check_simple(cmd, cwd, text, depth)
+
+
+def log(reason):
+    try:
+        os.makedirs(os.path.dirname(EVENT_LOG), exist_ok=True)
+        with open(EVENT_LOG, 'a') as fh:
+            fh.write(json.dumps({'ts': int(time.time()), 'hook': 'destroy-guard', 'event': 'block',
+                                 'detail': reason}) + '\n')
+    except Exception:
+        pass
+
+
+def main():
+    if os.path.exists(KILL_SWITCH) or os.environ.get('GMOS_ADMIN_OVERRIDE') == '1':
+        return 0
+    if os.environ.get('GMOS_DESTROY_GUARD') == '0':
+        return 0
+    data = json.load(sys.stdin)
+    if data.get('tool_name') != 'Bash':
+        return 0
+    command = (data.get('tool_input') or {}).get('command') or ''
+    cwd = data.get('cwd') or os.getcwd()
+    try:
+        scan(command, cwd)
+    except Block as b:
+        log(b.what)
+        sys.stderr.write(
+            f"DESTROY GUARD BLOCK: {b.what}\n\n"
+            "This command can destroy work or data that cannot be brought back.\n"
+            f"Safer way: {b.safer}\n"
+            "It is a safety gate, not a missing capability. To proceed:\n"
+            "  1. Tell the user exactly what would be removed and why you want to.\n"
+            "  2. If they agree, THEY run it: typing `! <command>` in Claude Code runs it in their own shell.\n"
+            "  Switch for this guard: GMOS_DESTROY_GUARD=0 in the environment Claude Code starts in.\n")
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception:
+        sys.exit(0)
