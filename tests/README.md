@@ -15,4 +15,4 @@ bash tests/stop-validator-cases.sh
 bash tests/hooks-cases.sh
 ```
 
-CI runs all three on Linux and macOS, next to `smoke.sh`, `shellcheck` and the install dry run.
+CI runs `smoke.sh`, `shellcheck` and the install dry run on Linux and macOS. The three case files are not in CI yet and have run on macOS only.
