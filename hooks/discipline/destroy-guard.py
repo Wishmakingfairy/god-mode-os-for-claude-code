@@ -180,12 +180,21 @@ def substitutions(text, single_quotes_literal):
     single_quotes_literal: on a command line, text in single quotes is not expanded. Inside a
     here-document it is."""
     found, i, n = [], 0, len(text)
+    dq = False      # inside double quotes: an apostrophe is just a character there
     while i < n:
         c = text[i]
         if c == '\\' and i + 1 < n:
-            i += 2
+            # inside double quotes a backslash only escapes $ ` " \ and a line break
+            if not dq or text[i + 1] in '$`"\\\n':
+                i += 2
+                continue
+            i += 1
             continue
-        if c == "'" and single_quotes_literal:
+        if c == '"' and single_quotes_literal:
+            dq = not dq
+            i += 1
+            continue
+        if c == "'" and single_quotes_literal and not dq:
             j = text.find("'", i + 1)
             i = n if j == -1 else j + 1
             continue
