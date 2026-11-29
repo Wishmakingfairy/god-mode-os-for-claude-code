@@ -174,58 +174,54 @@ def normalize(text):
     return ''.join(out), bodies
 
 
-def substitutions(text, single_quotes_literal):
-    """The commands inside $( ) and backticks, read with nesting and quotes in mind.
-    Only the outermost ones are returned; scan() finds the inner ones when it reads them.
-    single_quotes_literal: on a command line, text in single quotes is not expanded. Inside a
-    here-document it is."""
-    found, i, n = [], 0, len(text)
-    dq = False      # inside double quotes: an apostrophe is just a character there
-    while i < n:
-        c = text[i]
-        if c == '\\' and i + 1 < n:
-            # inside double quotes a backslash only escapes $ ` " \ and a line break
-            if not dq or text[i + 1] in '$`"\\\n':
-                i += 2
-                continue
-            i += 1
-            continue
-        if c == '"' and single_quotes_literal:
-            dq = not dq
-            i += 1
-            continue
-        if c == "'" and single_quotes_literal and not dq:
-            j = text.find("'", i + 1)
-            i = n if j == -1 else j + 1
-            continue
-        if text.startswith('$(', i) and not text.startswith('$((', i):
-            depth, j, q = 1, i + 2, ''
-            while j < n and depth:
-                d = text[j]
-                if q:
-                    if d == '\\' and q == '"':
+def substitutions(text):
+    """Every piece of text that could be a command inside $( ) or backticks.
+
+    The guard does not trust its own reading of quotes here. Shell quoting has enough corners
+    (an apostrophe in double quotes, quotes inside ${ }, $'...') that a reader which skips
+    "quoted" text can be led past a real command. So quotes are not used to skip anything:
+    every $( and every backtick counts, wherever it stands, and each $( is closed in two ways,
+    once counting brackets with quotes in mind and once counting brackets only. Reading too
+    much costs a false stop now and then. Reading too little would let a delete through.
+    """
+    found, n = [], len(text)
+    i = text.find('$(')
+    while i != -1:
+        if not text.startswith('$((', i):
+            for quote_aware in (True, False):
+                depth, j, q = 1, i + 2, ''
+                while j < n and depth:
+                    d = text[j]
+                    if q:
+                        if d == '\\' and q == '"':
+                            j += 1
+                        elif d == q:
+                            q = ''
+                    elif quote_aware and d in ('"', "'"):
+                        q = d
+                    elif d == '\\':
                         j += 1
-                    elif d == q:
-                        q = ''
-                elif d in ('"', "'"):
-                    q = d
-                elif d == '\\':
+                    elif d == '(':
+                        depth += 1
+                    elif d == ')':
+                        depth -= 1
                     j += 1
-                elif d == '(':
-                    depth += 1
-                elif d == ')':
-                    depth -= 1
-                j += 1
-            found.append(text[i + 2:j - 1] if depth == 0 else text[i + 2:])
-            i = j
-            continue
-        if c == '`':
-            j = text.find('`', i + 1)
-            found.append(text[i + 1:] if j == -1 else text[i + 1:j])
-            i = n if j == -1 else j + 1
-            continue
-        i += 1
+                inner = text[i + 2:j - 1] if depth == 0 else text[i + 2:]
+                if inner not in found:
+                    found.append(inner)
+        i = text.find('$(', i + 2)
+    ticks = [k for k, c in enumerate(text) if c == '`' and (k == 0 or text[k - 1] != '\\')]
+    for k in range(0, len(ticks) - 1):
+        inner = text[ticks[k] + 1:ticks[k + 1]]
+        if inner not in found:
+            found.append(inner)
+    if len(ticks) % 2 == 1 and text[ticks[-1] + 1:] not in found:
+        found.append(text[ticks[-1] + 1:])
     return found
+
+
+# Quoting the guard cannot read reliably: a quote inside ${ }, or a $'...' string.
+AMBIGUOUS_QUOTING = re.compile(r"""\$\{[^}]*['"]|\$'""")
 
 
 # Commands that take a here-document as plain text: it goes to a file, a message or a filter.
@@ -487,6 +483,11 @@ def check_simple(cmd, cwd, whole, depth):
 def scan(text, cwd, depth=0):
     if depth > 4 or not text.strip():
         return
+    if AMBIGUOUS_QUOTING.search(text):
+        m = ROUGH.search(text)
+        if m:
+            raise Block(f"this command uses quoting the guard cannot read reliably, and it contains `{m.group(0).strip()[:40]}`.",
+                        "Run the destructive part as its own plain command, or let the user run it.")
     text, bodies = normalize(text)
     for kinds, body, quoted in bodies:
         # Only a body that is fed to a shell is read as commands.
@@ -496,7 +497,7 @@ def scan(text, cwd, depth=0):
         # body is fed to. They are taken from the raw body: a '#' or a '<<' in there means
         # nothing to the shell, so the command-line rules must not be applied to it.
         if not quoted:
-            for inner in substitutions(body, single_quotes_literal=False):
+            for inner in substitutions(body):
                 scan(inner, cwd, depth + 1)
         for kind in kinds:
             if kind.startswith('sql:'):
@@ -510,7 +511,7 @@ def scan(text, cwd, depth=0):
                     raise Block(f"a program in a here-document ({what}) contains `{m.group(0).strip()[:40]}`.",
                                 "Put the program in a file the user can read, or let the user run it.")
     # command substitutions on the command line are commands too
-    for inner in substitutions(text, single_quotes_literal=True):
+    for inner in substitutions(text):
         scan(inner, cwd, depth + 1)
     try:
         tokens = tokenize(text)
