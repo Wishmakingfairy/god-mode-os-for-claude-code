@@ -5,14 +5,21 @@
 # work, a dropped database, a destroyed cloud setup.
 #
 # It only fires when there is something to lose:
-#   - rm -r on the root, the home folder, a folder directly under home, the project folder or
-#     its parents, the .git folder, a path outside the project, or a target it cannot resolve
-#   - git reset --hard, checkout ., restore ., checkout -f: only when the work tree has changes
+#   - rm -r on the root, the home folder, a folder directly under it, the project folder or its
+#     parents, .git, another repository, a path outside the project, a source folder with
+#     uncommitted changes, or a target it cannot resolve. The project is the git work tree the
+#     session runs in. Variables set on the same line and for-loops are followed, and so is cd.
+#   - git reset --hard, checkout . , restore . , checkout or restore of a whole folder,
+#     checkout -f, switch -f: only when the work tree has uncommitted changes, and not after a
+#     git stash or a full commit earlier on the same line. One file passes.
 #   - git clean -f, git stash drop/clear, git push --force (--force-with-lease passes)
-#   - DROP DATABASE/TABLE/SCHEMA, TRUNCATE, DELETE without WHERE, sent through a database client
-#   - terraform destroy, docker volume prune, kubectl delete namespace, aws s3 rb/rm --recursive,
-#     mkfs, dd onto a device
-# Deleting a build folder inside the project, a temp folder, or single files passes.
+#   - DROP DATABASE/TABLE/SCHEMA, TRUNCATE, DELETE without WHERE through a database client,
+#     also piped in or started through docker exec; framework resets (prisma, artisan, Django)
+#   - terraform/pulumi/cdk destroy, docker volumes, compose down -v, kubectl delete namespace,
+#     aws s3 rb / rm --recursive, gh repo delete, mkfs, dd onto a device
+# Deleting a build folder, a cache, a temp folder or single files passes.
+# Not covered: what a script does (npm run clean, make clean), and overwriting (> file, mv, cp,
+# rsync --delete).
 #
 # Opt-in. Switch it on:  touch ~/.god-mode-os/destroy-guard-on   (or set GMOS_DESTROY_GUARD=1)
 # GMOS_DESTROY_GUARD=0 forces it off. Honors the kill switch and GMOS_ADMIN_OVERRIDE=1.
@@ -27,10 +34,15 @@ GMOS_HOME = os.environ.get('GMOS_HOME') or os.path.join(HOME, '.god-mode-os')
 KILL_SWITCH = os.environ.get('GMOS_KILL_SWITCH') or os.path.join(HOME, '.claude', '.god-mode-disabled')
 EVENT_LOG = os.environ.get('GMOS_EVENT_LOG') or os.path.join(GMOS_HOME, 'events.jsonl')
 
+# Folders under home that only hold things a tool can fetch or build again.
+CACHE_ROOTS = ('~/.cache', '~/Library/Caches', '~/Library/Developer/Xcode/DerivedData', '~/.npm/_npx',
+               '~/.npm/_cacache', '~/.gradle/caches', '~/.pnpm-store')
+# What happened earlier in the same command line: `git stash && git reset --hard` loses nothing.
+CHAIN = {'saved': False, 'added': False}
 TEMP_ROOTS = ('/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp', '/var/folders', '/private/var/folders')
 WRAPPERS = {'sudo', 'command', 'time', 'nohup', 'nice', 'env', 'exec', 'builtin', 'doas'}
 # Words of the shell language that stand in front of a command: `then rm ...`, `do git ...`.
-KEYWORDS = {'if', 'then', 'else', 'elif', 'while', 'until', 'do', '!', '{', '(', 'time', 'coproc'}
+KEYWORDS = {'if', 'then', 'else', 'elif', 'while', 'until', 'do', '!', '{', '(', 'coproc'}
 # Programs that start another program given in their arguments: `timeout 5 rm ...`,
 # `xargs rm ...`. The command they start is looked for among their arguments.
 LAUNCHERS = {'timeout', 'gtimeout', 'xargs', 'gxargs', 'stdbuf', 'ionice', 'caffeinate', 'watch',
@@ -132,6 +144,7 @@ class Folders:
         self.chained = False    # the command about to run is joined to the one before by '&&'
         self.saved = []         # states at each open bracket
         self.last = ''          # the operator before the command about to run
+        self.made = set()       # folders created on this command line (mkdir -p x && cd x)
 
     def before_command(self):
         if not self.chained and self.aside:
@@ -147,8 +160,14 @@ class Folders:
         core = ''.join(c for c in joiner if c not in '(){} \t')
         if cmd:
             moved = []
+            c = strip_prefix(cmd)
+            if c and os.path.basename(c[0]) == 'mkdir':
+                for f in self.now:
+                    for w in c[1:]:
+                        if f and not w.startswith('-') and '$' not in w:
+                            self.made.add(real(w if os.path.isabs(w) else os.path.join(f, w)))
             for f in self.now:
-                g = follow_cd(cmd, f)
+                g = follow_cd(cmd, f, self.made)
                 if g not in moved:
                     moved.append(g)
             if moved != self.now:
@@ -273,16 +292,33 @@ def normalize(text):
     return ''.join(out), bodies
 
 
-def substitutions(text):
-    """Every piece of text that could be a command inside $( ) or backticks.
+def unclear_quoting(text):
+    """True when the text uses quoting this guard does not trust itself to read: a $'...' or
+    $"..." string, a quote inside ${ }, or a case statement (its patterns close brackets that
+    were never opened). Plain single and double quotes are read the way the shell reads them."""
+    if "$'" in text or '$"' in text or re.search(r'\besac\b', text):
+        return True
+    i = text.find('${')
+    while i != -1:
+        j = text.find('}', i)
+        if j == -1 or "'" in text[i:j] or '"' in text[i:j]:
+            return True
+        i = text.find('${', j)
+    return False
 
-    The guard does not trust its own reading of quotes here. Shell quoting has enough corners
-    (an apostrophe in double quotes, quotes inside ${ }, $'...') that a reader which skips
-    "quoted" text can be led past a real command. So quotes are not used to skip anything:
-    every $( and every backtick counts, wherever it stands, and each $( is closed in two ways,
-    once counting brackets with quotes in mind and once counting brackets only. Reading too
-    much costs a false stop now and then. Reading too little would let a delete through.
-    """
+
+def substitutions(text, trust_quotes=False):
+    """The commands inside $( ) and backticks.
+
+    trust_quotes=True (a command line with plain quoting): read the way the shell does. Text
+    in single quotes is not expanded, so nothing is taken from it. Only the outermost
+    substitutions are returned; scan() reads each one as a command line of its own and finds
+    what is inside, here-documents included.
+
+    trust_quotes=False (a here-document body, or quoting the guard does not trust): quotes
+    are not used to skip anything. Every $( and every backtick counts, and each $( is closed
+    in two ways, with and without quotes in mind. Reading too much costs a false stop;
+    reading too little would let a delete through."""
     found, seen, n = [], set(), len(text)
 
     def add(inner):
@@ -292,6 +328,53 @@ def substitutions(text):
             if len(found) > MAX_SUBSTITUTIONS:
                 raise TooComplex()
 
+    def close(i, quote_aware):
+        """The index just past the bracket that closes the $( at i."""
+        depth, j, q = 1, i + 2, ''
+        while j < n and depth:
+            d = text[j]
+            if q:
+                if d == '\\' and q == '"':
+                    j += 1
+                elif d == q:
+                    q = ''
+            elif quote_aware and d in ('"', "'"):
+                q = d
+            elif d == '\\':
+                j += 1
+            elif d == '(':
+                depth += 1
+            elif d == ')':
+                depth -= 1
+            j += 1
+        return j, depth == 0
+
+    if trust_quotes:
+        i, dq = 0, False
+        while i < n:
+            c = text[i]
+            if c == '\\':
+                i += 2
+            elif c == '"':
+                dq = not dq
+                i += 1
+            elif c == "'" and not dq:
+                j = text.find("'", i + 1)
+                i = n if j == -1 else j + 1
+            elif text.startswith('$(', i) and not text.startswith('$((', i):
+                j, closed = close(i, True)
+                add(text[i + 2:j - 1] if closed else text[i + 2:])
+                i = j
+            elif c == '`':
+                j = i + 1
+                while j < n and text[j] != '`':
+                    j += 2 if text[j] == '\\' else 1
+                add(text[i + 1:j])
+                i = j + 1
+            else:
+                i += 1
+        return found
+
     starts = 0
     i = text.find('$(')
     while i != -1:
@@ -300,26 +383,9 @@ def substitutions(text):
             if starts > MAX_SUBSTITUTIONS:
                 raise TooComplex()
             for quote_aware in (True, False):
-                depth, j, q = 1, i + 2, ''
-                while j < n and depth:
-                    d = text[j]
-                    if q:
-                        if d == '\\' and q == '"':
-                            j += 1
-                        elif d == q:
-                            q = ''
-                    elif quote_aware and d in ('"', "'"):
-                        q = d
-                    elif d == '\\':
-                        j += 1
-                    elif d == '(':
-                        depth += 1
-                    elif d == ')':
-                        depth -= 1
-                    j += 1
-                add(text[i + 2:j - 1] if depth == 0 else text[i + 2:])
+                j, closed = close(i, quote_aware)
+                add(text[i + 2:j - 1] if closed else text[i + 2:])
         i = text.find('$(', i + 2)
-
     # a backtick is escaped only when an odd number of backslashes stands in front of it
     ticks = []
     for k, c in enumerate(text):
@@ -390,16 +456,16 @@ def expand_dollar_quotes(text):
 
 
 def blind_check(text, cwd):
-    """The second reading, done for every command: as if no quote and no backslash were
-    there. The text is cut at every control character and line break, and each piece is
-    checked with the full rules.
+    """A second reading, used when the quoting is of a kind this guard does not trust itself
+    to read (see unclear_quoting): as if no quote and no backslash were there. The text is cut
+    at every control character and line break, and each piece is checked with the full rules.
 
-    Shell quoting has too many corners for this guard to be sure where quoted text begins and
-    ends (an apostrophe in double quotes, quotes inside ${ } and $( ), $'...', a case pattern
-    that closes a bracket early). So it does not rely on that reading alone. The price: a line
-    or a bracketed piece that starts with a destructive command is stopped even when it is
-    only text, for example inside a quoted here-document. Text that mentions such a command
-    in the middle of a sentence passes, because a piece is checked by its first word."""
+    The price in such a command: a line or a bracketed piece that starts with a destructive
+    command is stopped even when it is only text. A sentence that mentions one passes, because
+    a piece is checked by its first word. Commands with plain single and double quotes are
+    not read this way: there the quotes are trusted, so a commit message, a search pattern or
+    a file written with a quoted here-document can name any command."""
+    CHAIN['saved'] = CHAIN['added'] = False
     plain = text.replace('\\\n', '').replace('\\', '').replace('"', '').replace("'", '')
     where = Folders(cwd)
     parts = re.split(r'([;&|\n(){}`]+)', plain)
@@ -424,7 +490,7 @@ DATA_SINKS = {'cat', 'tee', 'git', 'gh', 'jq', 'grep', 'wc', 'sort', 'head', 'ta
 CODE_RUNNERS = {'python', 'python3', 'node', 'deno', 'bun', 'ruby', 'perl', 'php', 'osascript'}
 CODE_DESTROY = re.compile(
     r'\brmtree\b|\bremovedirs\b|\brmSync\b|\brmdirSync\b|\bfs(\.promises)?\.rm\b|\bDeno\.remove\b'
-    r'|\brecursive\s*:\s*true\b|\brm_rf\b|\brm_r\b|\bremove_tree\b'
+    r'|\b(?:rm|rmdir)\w{0,8}\s*\([^)]{0,300}recursive\s*:\s*true|\brm_rf\b|\brm_r\b|\bremove_tree\b'
     r'|[\'"](?:[^\'"\s]*/)?rm[\'"]\s*,\s*(?:[\'"][^\'"]*[\'"]\s*,\s*)*[\'"]-[A-Za-z]*[rR]', re.I)
 
 
@@ -487,7 +553,7 @@ def rough(text):
         have = set(names)
         low = ' '.join(piece.lower().split())
         for phrase in _SQL_WORDS:
-            if phrase in low:
+            if phrase in low and not (phrase == 'delete from' and ' where ' in low + ' '):
                 return phrase.strip()
         if 'rm' in have:
             k = names.index('rm')
@@ -556,20 +622,57 @@ def strip_prefix(cmd):
     return cmd[i:]
 
 
-def git_dirty(folder):
-    """True when the git work tree at folder has changes. None when it is not a repo or unknown."""
+def git_out(folder, *args):
+    """Run git in folder. Returns (state, output): state is 'ok', 'norepo' or 'unknown'."""
     try:
-        r = subprocess.run(['git', '-C', folder, 'status', '--porcelain'],
-                           capture_output=True, text=True, timeout=6)
-        if r.returncode != 0:
-            return None
-        return bool(r.stdout.strip())
-    except Exception:
-        return None
+        r = subprocess.run(['git', '-C', folder] + list(args), capture_output=True, text=True, timeout=3)
+    except (subprocess.SubprocessError, OSError):
+        return 'unknown', ''        # the guard's own time limit is not caught here on purpose
+    if r.returncode == 0:
+        return 'ok', r.stdout
+    if 'not a git repository' in (r.stderr or '').lower():
+        return 'norepo', ''
+    return 'unknown', ''
 
 
-def follow_cd(cmd, cur):
-    """The folder a command sequence is in after this command. None = the guard cannot tell."""
+def git_dirty(folder, paths=None, tracked_only=False):
+    """True when the work tree (or these paths in it) holds changes that would be lost.
+    No repository: False, there is nothing git could lose. When git cannot answer (it fails,
+    or takes too long), True: the guard cannot tell, so it does not open the gate."""
+    args = ['status', '--porcelain']
+    if paths:
+        args += ['--'] + list(paths)
+    state, out = git_out(folder, *args)
+    if state == 'norepo':
+        return False
+    if state == 'unknown':
+        return True
+    lines = [l for l in out.splitlines() if l.strip()]
+    if tracked_only:
+        lines = [l for l in lines if not l.startswith('??')]
+    return bool(lines)
+
+
+def project_root():
+    """The project: the git work tree the session runs in, else the session's folder."""
+    if ROOT.get('root') is None:
+        cwd = ROOT['path'] or HOME
+        state, out = git_out(cwd, 'rev-parse', '--show-toplevel')
+        ROOT['root'] = real(out.strip()) if state == 'ok' and out.strip() else real(cwd)
+    return ROOT['root']
+
+
+def is_cache(path):
+    for c in CACHE_ROOTS:
+        root = real(HOME + c[1:])
+        if path != root and inside(path, root):
+            return True
+    return False
+
+
+def follow_cd(cmd, cur, made=()):
+    """The folder a command sequence is in after this command. None = the guard cannot tell.
+    made: folders created earlier on the same command line (mkdir -p x && cd x)."""
     c = strip_prefix(cmd)
     if not c or os.path.basename(c[0]) not in ('cd', 'pushd'):
         return cur
@@ -577,19 +680,67 @@ def follow_cd(cmd, cur):
     if not targets:
         return HOME
     t = re.sub(r'\$\{?HOME\}?', HOME, targets[0])
+    if 'mktemp' in t:
+        return real('/tmp/gmos-mktemp')         # a fresh temp folder, whatever its name
     if t == '-' or '$' in t or '`' in t or '*' in t or re.match(r'^[+-]\d+$', t):
         return None
     bare = not t.startswith(('/', './', '../', '~')) and t not in ('.', '..')
     if bare and (os.environ.get('CDPATH') or ROOT.get('cdpath')):
         return None         # with CDPATH set, a bare name may lead somewhere else
-    if not os.path.isabs(t) and not t.startswith('~') and \
-            (cur is None or not os.path.isdir(os.path.join(cur, t))):
-        return None         # no such folder here: the cd fails, or leads elsewhere
     if t == '~' or t.startswith('~/'):
         t = HOME + t[1:]
     if os.path.isabs(t):
         return real(t)
-    return real(os.path.join(cur, t)) if cur else None
+    if cur is None:
+        return None
+    dest = real(os.path.join(cur, t))
+    if not os.path.isdir(dest) and dest not in made:
+        return None         # no such folder here: the cd fails, or leads elsewhere
+    return dest
+
+
+def variable_values(name, whole, cwd):
+    """The values a shell variable can have at this point, as far as the command line itself
+    says: a literal assignment (OUT=dist), a for loop (for d in a b c), or a few well-known
+    names. None when the guard cannot tell."""
+    if name == 'HOME':
+        return [HOME]
+    if name == 'PWD':
+        return [cwd] if cwd else None
+    if name == 'CLAUDE_PROJECT_DIR':
+        return [project_root()]
+    if name == 'TMPDIR':
+        return ['/tmp/gmos-tmpdir']
+    values = []
+    for m in re.finditer(r'(?:^|[\s;&|(])' + re.escape(name) + r'=("[^"$`\n]*"|\'[^\'\n]*\'|[^\s;&|()$`"\']*)', whole):
+        values.append(m.group(1).strip('"\''))
+    for m in re.finditer(r'\bfor\s+' + re.escape(name) + r'\s+in\s+([^;\n]*?)\s*(?:;|\n)\s*do\b', whole):
+        words = m.group(1).split()
+        if any('$' in w or '`' in w or '*' in w for w in words):
+            return None
+        values += [w.strip('"\'') for w in words]
+    if not values or len(values) > 20 or any(v == '' for v in values):
+        return None         # nothing found, or set from something the guard cannot read
+    return values
+
+
+def expand_target(raw, whole, cwd):
+    """Every path an rm target can stand for, or None when a variable in it is unknown."""
+    t = raw.replace('$$', '0')
+    if cwd:
+        t = t.replace('$(pwd)', cwd).replace('`pwd`', cwd)
+    if '`' in t or '$(' in t:
+        return None
+    out = ['']
+    pos = 0
+    for m in re.finditer(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)', t):
+        vals = variable_values(m.group(1) or m.group(2), whole, cwd)
+        if vals is None:
+            return None
+        out = [o + t[pos:m.start()] + v for o in out for v in vals][:40]
+        pos = m.end()
+    out = [o + t[pos:] for o in out]
+    return None if any('$' in o for o in out) else out
 
 
 def check_rm(args, cwd, whole):
@@ -597,50 +748,60 @@ def check_rm(args, cwd, whole):
     recursive = any(a in ('--recursive',) or (not a.startswith('--') and re.search(r'[rR]', a)) for a in flags)
     if not recursive:
         return
-    targets = [a for a in args if not a.startswith('-')]
-    cwd_real = real(ROOT['path'] or cwd or HOME)     # the project folder, not the current one
-    for raw in targets:
-        t = raw
-        if re.search(r'\$\{?HOME\}?', t):
-            t = re.sub(r'\$\{?HOME\}?', HOME, t)
-        if '$' in t or '`' in t:
-            names = re.findall(r'\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?', t)
-            from_mktemp = bool(names) and '`' not in t and re.match(r'^\$\{?[A-Za-z_]', t) and all(
-                re.search(r'(^|[\s;&|(])' + re.escape(v) + r'=["\']?(\$\(\s*mktemp\b|`\s*mktemp\b)', whole)
-                for v in names)
-            if from_mktemp:
+    root = project_root()
+    home = real(HOME)
+    for raw in [a for a in args if not a.startswith('-')]:
+        candidates = [raw]
+        if '$' in raw or '`' in raw:
+            candidates = expand_target(raw, whole, cwd)
+            if candidates is None:
+                names = re.findall(r'\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?', raw)
+                from_mktemp = bool(names) and '`' not in raw and re.match(r'^\$\{?[A-Za-z_]', raw) and all(
+                    re.search(r'(^|[\s;&|(])' + re.escape(v) + r'=["\']?(\$\(\s*mktemp\b|`\s*mktemp\b)', whole)
+                    for v in names)
+                if from_mktemp:
+                    continue
+                raise Block(f"rm -r on '{raw}': the target holds a variable the guard cannot resolve. "
+                            "If it is empty, this deletes from the root.",
+                            "Print the variable first, then delete the exact path.")
+        for t in candidates:
+            if t == '~' or t.startswith('~/'):
+                t = HOME + t[1:]
+            star = t in ('*', '.*', './*', './.*') or t.endswith('/*') or t.endswith('/.*')
+            base = t[:-1].rstrip('/') if star else t.rstrip('/')
+            if star and base in ('', '.'):
+                base = '.'
+            if cwd is None and not os.path.isabs(base):
+                raise Block(f"rm -r on '{raw}' after a cd the guard cannot follow. It cannot tell which folder this deletes.",
+                            "Use the full path of the folder you mean.")
+            path = real(base if os.path.isabs(base) else os.path.join(cwd, base or '/'))
+            if t.startswith('/') and base == '':
+                path = '/'
+            if is_temp(path) or is_cache(path):
                 continue
-            raise Block(f"rm -r on '{raw}': the target holds a variable the guard cannot resolve. "
-                        "If it is empty, this deletes from the root.",
-                        "Print the variable first, then delete the exact path.")
-        if t == '~' or t.startswith('~/'):
-            t = HOME + t[1:]
-        star = t in ('*', '.*', './*', './.*') or t.endswith('/*') or t.endswith('/.*')
-        base = t[:-1].rstrip('/') if star else t.rstrip('/')
-        if star and base in ('', '.'):
-            base = '.'
-        if cwd is None and not os.path.isabs(base):
-            raise Block(f"rm -r on '{raw}' after a cd the guard cannot follow. It cannot tell which folder this deletes.",
-                        "Use the full path of the folder you mean.")
-        path = real(base if os.path.isabs(base) else os.path.join(cwd, base or '/'))
-        if raw.startswith('/') and base == '':
-            path = '/'
-        label = None
-        if path == '/':
-            label = 'the root folder'
-        elif path == real(HOME):
-            label = 'your home folder'
-        elif os.path.dirname(path) in ('/', real(HOME)) and not is_temp(path):
-            label = f"a top-level folder ({path})"
-        elif inside(cwd_real, path):
-            label = 'the whole project folder' if path == cwd_real else f"a parent of the project ({path})"
-        elif os.path.basename(path) == '.git':
-            label = 'the git history (.git)'
-        elif not inside(path, cwd_real) and not is_temp(path):
-            label = f"a folder outside this project ({path})"
-        if label:
-            raise Block(f"rm -r would delete {label}.",
-                        "Delete the exact sub-folder you mean, or move it to the Trash instead.")
+            label, safer = None, "Delete the exact sub-folder you mean, or move it to the Trash instead."
+            if path == '/':
+                label = 'the root folder'
+            elif path == home:
+                label = 'your home folder'
+            elif os.path.dirname(path) in ('/', home):
+                label = f"a top-level folder ({path})"
+            elif inside(root, path):
+                label = 'the whole project folder' if path == root else f"a parent of the project ({path})"
+            elif os.path.basename(path) == '.git':
+                label = 'the git history (.git)'
+            elif not inside(path, root):
+                label = f"a folder outside this project ({path})"
+            elif root in (home, '/'):
+                label = (f"{path}. The session runs in your home folder, so the guard cannot tell a "
+                         "project from your own files")
+            elif os.path.exists(os.path.join(path, '.git')):
+                label = f"a whole git repository ({path})"
+            elif os.path.isdir(path) and git_dirty(root, [path], tracked_only=True):
+                label = f"{path}, which holds changes that are not committed"
+                safer = "Commit or stash the changes first. A folder git has fully saved can be deleted."
+            if label:
+                raise Block(f"rm -r would delete {label}.", safer)
 
 
 def check_find(args, cwd):
@@ -655,11 +816,15 @@ def check_find(args, cwd):
     roots = roots or ['.']
     filtered = any(a in ('-name', '-iname', '-path', '-ipath', '-regex', '-mtime', '-mmin', '-newer', '-size', '-empty')
                    for a in args)
+    root = project_root()
     for r in roots:
         t = HOME + r[1:] if (r == '~' or r.startswith('~/')) else re.sub(r'\$\{?HOME\}?', HOME, r)
         path = real(t if os.path.isabs(t) else os.path.join(cwd, t))
+        if is_temp(path) or is_cache(path):
+            continue
         broad = path in ('/', real(HOME)) or os.path.dirname(path) == '/'
-        if broad or not filtered:
+        whole_project = inside(root, path) or not inside(path, root)
+        if broad or (whole_project and not filtered):
             raise Block(f"find with a delete on '{r}'" + ('' if filtered else ' and no filter') + '.',
                         "Run it without the delete first and read the list.")
 
@@ -680,32 +845,65 @@ def check_git(args, cwd):
     if not rest:
         return
     sub, opts = rest[0], rest[1:]
+    shorts = ''.join(o[1:] for o in opts if o.startswith('-') and not o.startswith('--'))
+
+    # what this command line has already saved: after a stash or a full commit nothing is lost
+    if sub == 'stash' and (not opts or opts[0] in ('push', 'save') or opts[0].startswith('-')):
+        CHAIN['saved'] = True
+        return
+    if sub == 'add' and any(o in ('-A', '--all', '.', '-u', '--update') for o in opts):
+        CHAIN['added'] = True
+        return
+    if sub == 'commit':
+        if 'a' in shorts or '--all' in opts or CHAIN['added']:
+            CHAIN['saved'] = True
+        return
 
     def lose_if_dirty(what):
-        if git_dirty(folder):
+        if not CHAIN['saved'] and git_dirty(folder):
             raise Block(f"{what} would throw away changes that are not committed.",
                         "Run `git stash` first (it keeps the changes), or commit them.")
+
+    def lose_paths(what, paths):
+        """A whole folder named: stopped when it holds uncommitted changes to tracked files.
+        One file is the ordinary way to take back an edit, and passes."""
+        for q in paths:
+            if q in ('.', './', ':/', '*'):
+                lose_if_dirty(what + ' .')
+            elif not CHAIN['saved'] and os.path.isdir(os.path.join(folder, q)) \
+                    and git_dirty(folder, [q], tracked_only=True):
+                raise Block(f"{what} {q} would throw away the uncommitted changes in that folder.",
+                            "Name the single files you mean, or run `git stash` first.")
 
     if sub == 'reset' and '--hard' in opts:
         lose_if_dirty('git reset --hard')
     elif sub == 'checkout':
         if any(o in ('-f', '--force') for o in opts):
             lose_if_dirty('git checkout --force')
-        paths = opts[opts.index('--') + 1:] if '--' in opts else [o for o in opts if not o.startswith('-')]
-        if any(p in ('.', './', ':/', '*') for p in paths):
-            lose_if_dirty('git checkout .')
+        if '--' in opts:
+            paths = opts[opts.index('--') + 1:]
+        else:
+            paths = [o for o in opts if not o.startswith('-')
+                     and (o in ('.', './', ':/', '*') or os.path.exists(os.path.join(folder, o)))]
+        lose_paths('git checkout', paths)
     elif sub == 'restore':
         index_only = ('--staged' in opts or '-S' in opts) and '--worktree' not in opts and '-W' not in opts
-        if any(o in ('.', './', ':/', '*') for o in opts) and not index_only:
-            lose_if_dirty('git restore .')
+        if not index_only:
+            lose_paths('git restore', [o for o in opts if not o.startswith('-')])
+    elif sub == 'switch':
+        if 'f' in shorts or '--force' in opts or '--discard-changes' in opts:
+            lose_if_dirty('git switch --discard-changes')
     elif sub == 'clean':
-        shorts = ''.join(o[1:] for o in opts if o.startswith('-') and not o.startswith('--'))
         if ('f' in shorts or '--force' in opts) and 'n' not in shorts and '--dry-run' not in opts:
             raise Block("git clean -f deletes files git does not track. They cannot be brought back.",
                         "Run `git clean -nd` first to see the list.")
     elif sub == 'stash' and opts and opts[0] in ('drop', 'clear'):
         raise Block(f"git stash {opts[0]} deletes saved work.",
                     "Run `git stash list` and `git stash show -p` first.")
+    elif sub == 'submodule' and 'foreach' in opts:
+        inner = [o for o in opts[opts.index('foreach') + 1:] if not o.startswith('-')]
+        if inner:
+            scan(' '.join(inner), folder, 2)
     elif sub == 'push':
         forced = any(o in ('-f', '--force') or (o.startswith('-') and not o.startswith('--') and 'f' in o[1:])
                      for o in opts)
@@ -740,7 +938,8 @@ def check_simple(cmd, cwd, whole, depth, blind=False):
             spend(word)     # launchers inside launchers: the shared budget keeps this bounded
             if name in ('xargs', 'gxargs', 'parallel') and os.path.basename(word) == 'rm':
                 flags = [a for a in args[k + 1:] if a.startswith('-')]
-                if any(a == '--recursive' or (not a.startswith('--') and re.search(r'[rR]', a)) for a in flags):
+                named = re.search(r'\bfind\s[^|;&\n]*-i?(?:name|path)\s[^|;&\n]*\|\s*g?(?:xargs|parallel)\b', whole)
+                if not named and any(a == '--recursive' or (not a.startswith('--') and re.search(r'[rR]', a)) for a in flags):
                     raise Block(f"{name} feeds rm -r with paths from a pipe. The guard cannot see what would be deleted.",
                                 "Print the list first, then delete the exact paths.")
             check_simple(args[k:], cwd, whole, depth, blind)
@@ -760,15 +959,36 @@ def check_simple(cmd, cwd, whole, depth, blind=False):
             scan(' '.join(args), cwd, depth + 1)
         return
     if name in ('npx', 'bunx', 'pnpm', 'yarn', 'bundle', 'uv', 'poetry') and args:
-        rest = [a for a in args if a not in ('exec', 'run', 'dlx', '-y', '--yes')]
+        rest = [a for a in args if a not in ('exec', 'run', 'dlx', '-y', '--yes', '--')]
+        if rest:
+            check_simple(rest, cwd, whole, depth, blind)
+        return
+    if name == 'npm' and args[:1] and args[0] in ('exec', 'x'):
+        rest = [a for a in args[1:] if a not in ('-y', '--yes', '--')]
         if rest:
             check_simple(rest, cwd, whole, depth, blind)
         return
 
     folders = [cwd] + [f for f in ALSO_IN['folders'] if f != cwd]
+    words = [a for a in args if not a.startswith('-')]      # the words, without options
+
+    def after(word):
+        """The arguments that follow this word, or None when it is not there."""
+        return args[args.index(word) + 1:] if word in args else None
+
+    def start_inside(rest):
+        """A tool that starts another program (docker exec, kubectl exec): try every position."""
+        for k, w in enumerate(rest):
+            if not w.startswith('-'):
+                spend(w)
+                check_simple(rest[k:], cwd, whole, depth, blind)
+
     if name == 'rm':
         for f in folders:
             check_rm(args, f, whole)
+    elif name in ('rimraf', 'rmrf'):
+        for f in folders:
+            check_rm(['-r'] + args, f, whole)
     elif name == 'find':
         for f in folders:
             check_find(args, f)
@@ -777,33 +997,86 @@ def check_simple(cmd, cwd, whole, depth, blind=False):
             check_git(args, f)
     elif name in DB_CLIENTS:
         check_sql(joined, name)
+        if '|' in whole or '<<<' in whole:
+            check_sql(whole, name)          # the statements may come in through a pipe
     elif name == 'dropdb':
         raise Block("dropdb deletes a database.", "Take a backup first, and let the user run it.")
-    elif name == 'supabase' and args[:2] == ['db', 'reset']:
+    elif name in CODE_RUNNERS and any(a in ('-c', '-e', '--eval', '-p', '--print') for a in args):
+        for flag in ('-c', '-e', '--eval', '-p', '--print'):
+            code = after(flag)
+            m = CODE_DESTROY.search(code[0]) if code else None
+            if m:
+                raise Block(f"a {name} one-liner contains `{m.group(0).strip()[:40]}`.",
+                            "Delete the exact path with a plain command the user can read.")
+        if name == 'php' and 'artisan' in words and any(a in ('migrate:fresh', 'migrate:reset', 'migrate:refresh', 'db:wipe') for a in args):
+            raise Block("This artisan command drops every table.", "Let the user run it.")
+    elif name == 'supabase' and after('db') and after('db')[:1] == ['reset']:
         raise Block("supabase db reset wipes the database.", "Let the user run it.")
-    elif name == 'prisma' and args[:2] == ['migrate', 'reset']:
-        raise Block("prisma migrate reset wipes the database.", "Use `prisma migrate dev`, or let the user run it.")
-    elif name in ('rails', 'rake') and any(re.match(r'^db:(drop|reset|purge)', a) for a in args):
-        raise Block("This Rails task drops the database.", "Let the user run it.")
-    elif name in ('terraform', 'tofu') and (args[:1] == ['destroy'] or (args[:1] == ['apply'] and '-destroy' in args)):
-        raise Block("terraform destroy removes the whole setup, data included.",
-                    "Run `terraform plan -destroy` and show the user the list.")
-    elif (name == 'docker-compose' or (name == 'docker' and args[:1] == ['compose'])) and 'down' in args \
-            and any(a in ('-v', '--volumes') or (a.startswith('-') and not a.startswith('--') and 'v' in a) for a in args):
-        raise Block("compose down with -v removes the volumes, and the data in them.",
-                    "Run `docker compose down` without -v.")
-    elif name == 'docker' and ((args[:2] == ['volume', 'prune']) or (args[:2] == ['volume', 'rm'])
-                               or (args[:2] == ['system', 'prune'] and '--volumes' in args)):
-        raise Block("This removes docker volumes, and the data in them.", "List them with `docker volume ls` first.")
-    elif name == 'kubectl' and args[:1] == ['delete'] and len(args) > 1 and args[1] in ('namespace', 'namespaces', 'ns'):
-        raise Block("Deleting a namespace removes everything in it.", "Let the user run it.")
-    elif name == 'aws' and args[:2] == ['s3', 'rb']:
-        raise Block("aws s3 rb removes a bucket.", "Let the user run it.")
-    elif name == 'aws' and args[:2] == ['s3', 'rm'] and '--recursive' in args:
-        raise Block("aws s3 rm --recursive empties a bucket or prefix.", "Add --dryrun first and read the list.")
+    elif name == 'prisma' and ((after('migrate') or [])[:1] == ['reset'] or '--force-reset' in args):
+        raise Block("This prisma command wipes the database.", "Use `prisma migrate dev`, or let the user run it.")
+    elif name in ('php', 'artisan') and ('artisan' in words or name == 'artisan') \
+            and any(a in ('migrate:fresh', 'migrate:reset', 'migrate:refresh', 'db:wipe') for a in args):
+        raise Block("This artisan command drops every table.", "Let the user run it.")
+    elif name.startswith('python') and any(w.endswith('manage.py') for w in words) \
+            and any(a in ('flush', 'sqlflush', 'reset_db') for a in words):
+        raise Block("This Django command empties the database.", "Let the user run it.")
+    elif any(re.match(r'^db:(drop|reset|purge|wipe)', a) for a in args) \
+            and name in ('rails', 'rake', 'sequelize', 'sequelize-cli', 'bin/rails', 'knex'):
+        raise Block("This task drops the database.", "Let the user run it.")
+    elif name in ('terraform', 'tofu', 'terragrunt', 'pulumi', 'cdk') \
+            and ('destroy' in words or ('apply' in words and '-destroy' in args)):
+        raise Block(f"{name} destroy removes the whole setup, data included.",
+                    "Show the user the plan of what would be removed, and let them run it.")
+    elif name == 'docker-compose' or (name == 'docker' and 'compose' in words):
+        rest = args if name == 'docker-compose' else after('compose')
+        sub_at = next((k for k, w in enumerate(rest) if w in ('down', 'rm', 'exec', 'run', 'up', 'build', 'ps',
+                                                              'logs', 'pull', 'stop', 'start', 'restart')), None)
+        sub = rest[sub_at] if sub_at is not None else ''
+        tail = rest[sub_at + 1:] if sub_at is not None else []
+        vol = any(a in ('-v', '--volumes') or (a.startswith('-') and not a.startswith('--') and 'v' in a) for a in tail)
+        if sub == 'down' and vol:
+            raise Block("compose down with -v removes the volumes, and the data in them.",
+                        "Run `docker compose down` without -v.")
+        if sub == 'rm' and vol:
+            raise Block("compose rm with -v removes the volumes, and the data in them.", "Leave out -v.")
+        if sub in ('exec', 'run'):
+            start_inside(tail)
+    elif name == 'docker':
+        sub = words[0] if words else ''
+        tail = after(sub) or []
+        if (sub == 'volume' and tail[:1] and tail[0] in ('prune', 'rm')) \
+                or (sub == 'system' and tail[:1] == ['prune'] and '--volumes' in args):
+            raise Block("This removes docker volumes, and the data in them.", "List them with `docker volume ls` first.")
+        if sub == 'rm' and any(a == '--volumes' or (a.startswith('-') and not a.startswith('--') and 'v' in a) for a in tail):
+            raise Block("docker rm -v removes the container's volumes, and the data in them.", "Leave out -v.")
+        if sub in ('exec', 'run'):
+            start_inside(tail)
+    elif name == 'kubectl':
+        if 'delete' in words and (set(words) & {'namespace', 'namespaces', 'ns'}):
+            raise Block("Deleting a namespace removes everything in it.", "Let the user run it.")
+        if 'delete' in words and '--all' in args and (set(words) & {'pvc', 'pv', 'persistentvolumeclaim', 'persistentvolumeclaims'}):
+            raise Block("This deletes every volume claim, and the data behind them.", "Let the user run it.")
+        if 'exec' in words:
+            start_inside(after('--') if '--' in args else after('exec'))
+    elif name == 'aws':
+        s3 = after('s3') or []
+        s3 = [a for a in s3 if not a.startswith('-')][:1]
+        if s3 == ['rb']:
+            raise Block("aws s3 rb removes a bucket.", "Let the user run it.")
+        if s3 == ['rm'] and '--recursive' in args:
+            raise Block("aws s3 rm --recursive empties a bucket or prefix.", "Add --dryrun first and read the list.")
+        gone = set(words) & {'delete-db-instance', 'delete-db-cluster', 'delete-bucket', 'delete-stack', 'delete-table'}
+        if gone:
+            raise Block(f"aws {sorted(gone)[0]} removes a cloud resource and its data.", "Let the user run it.")
+    elif name in ('gsutil', 'gcloud') and (('rm' in words and any(a.startswith('-') and re.search(r'[rR]', a) for a in args))
+                                           or 'rb' in words):
+        raise Block("This removes storage bucket content.", "Let the user run it.")
+    elif name == 'gh' and words[:2] == ['repo', 'delete']:
+        raise Block("gh repo delete removes the repository on GitHub.", "Let the user run it.")
     elif name.startswith('mkfs'):
         raise Block("mkfs formats a disk.", "Let the user run it.")
-    elif name == 'dd' and any(a.startswith('of=/dev/') for a in args):
+    elif name == 'dd' and any(a.startswith('of=/dev/') and a[3:] not in ('/dev/null', '/dev/zero', '/dev/stdout',
+                                                                        '/dev/stderr', '/dev/tty') for a in args):
         raise Block("dd would write over a device.", "Let the user run it.")
     elif name == 'diskutil' and args[:1] and args[0].lower().startswith(('erase', 'partition', 'zero', 'secureerase')):
         raise Block("diskutil would erase a disk.", "Let the user run it.")
@@ -813,15 +1086,17 @@ def scan(text, cwd, depth=0):
     if depth > 4 or not text.strip():
         return
     spend(text)
-    if depth == 0:
+    trusted = not unclear_quoting(text)
+    if depth == 0 and not trusted:
         blind_check(text, cwd)      # the whole text, here-documents included, quotes ignored
         # A $'...' string is also read written out. Both spellings are checked, so writing it
-        # out can only add a stop: if the guard is wrong about where such a string is, the
-        # original text has still been read as it stands.
+        # out can only add a stop.
         expanded = expand_dollar_quotes(text)
         if expanded != text:
             blind_check(expanded, cwd)
             scan(expanded, cwd, depth + 1)
+    if depth == 0:
+        CHAIN['saved'] = CHAIN['added'] = False
     text, bodies = normalize(text)
     for kinds, body, quoted in bodies:
         # Only a body that is fed to a shell is read as commands.
@@ -864,7 +1139,7 @@ def scan(text, cwd, depth=0):
         where.after_command(cmd, joiner)
     ALSO_IN['folders'] = []
     # command substitutions on the command line are commands too
-    for inner in substitutions(text):
+    for inner in substitutions(text, trusted):
         scan(inner, cwd, depth + 1)
 
 
@@ -885,9 +1160,12 @@ def deadline(seconds):
 def log(reason):
     try:
         os.makedirs(os.path.dirname(EVENT_LOG), exist_ok=True)
+        new = not os.path.exists(EVENT_LOG)
         with open(EVENT_LOG, 'a') as fh:
             fh.write(json.dumps({'ts': int(time.time()), 'hook': 'destroy-guard', 'event': 'block',
                                  'detail': reason}) + '\n')
+        if new:
+            os.chmod(EVENT_LOG, 0o600)      # it records paths
     except Exception:
         pass
 
@@ -904,8 +1182,11 @@ def main():
     if data.get('tool_name') != 'Bash':
         return 0
     command = (data.get('tool_input') or {}).get('command') or ''
+    if not isinstance(command, str):
+        command = str(command)
     cwd = data.get('cwd') or os.getcwd()
     ROOT['path'] = cwd
+    ROOT['root'] = None         # the project folder, found when a rule first needs it
     ROOT['cdpath'] = 'CDPATH' in command
     try:
         try:

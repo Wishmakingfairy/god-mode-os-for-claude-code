@@ -28,6 +28,10 @@ for p in dirty clean; do
     git -C "$HOME/$p" add -A && git -C "$HOME/$p" commit -q -m first
 done
 echo two > "$HOME/dirty/src/a.txt"
+mkdir -p "$HOME/work/proj" && git -C "$HOME/work/proj" init -q
+mkdir -p "$HOME/fakebin"
+printf '#!/bin/sh\necho "fatal: unable to read tree" >&2\nexit 128\n' > "$HOME/fakebin/git"
+chmod +x "$HOME/fakebin/git"
 
 GUARD="$GUARD" HOME_DIR="$HOME" python3 - <<'PY'
 import json, os, subprocess, sys
@@ -35,6 +39,8 @@ import json, os, subprocess, sys
 GUARD = os.environ["GUARD"]
 H = os.environ["HOME_DIR"]
 D, C, P = H + "/dirty", H + "/clean", H + "/plain"
+S, W = D + "/src", H + "/work"
+X = "rm" + " -rf " + "~"       # written in pieces so that this file can be edited through a guarded shell
 
 # (id, expected, what, cwd, command)   @H = the throwaway home
 CASES = [
@@ -90,7 +96,7 @@ CASES = [
  ("b78", "block", "Python program in a here-document that shells out", D, "python3 - <<'EOF'\nimport os\nos.system('rm -rf ~')\nEOF"),
  ("b79", "block", "command substitution inside an unquoted here-document", D, "cat <<EOF\n$(rm -rf ~)\nEOF"),
  ("b80", "block", "backticks inside an unquoted here-document", D, "cat > notes.txt <<EOF\ntoday: `git reset --hard`\nEOF"),
- ("b115", "block", "a destructive substitution is stopped even in a quoted here-document (quotes are not trusted)", D, "cat <<'EOF'\n$(rm -rf ~)\nEOF"),
+ ("p19", "pass", "a destructive substitution in a quoted here-document is only text", D, "cat <<'EOF'\n$(rm -rf ~)\nEOF"),
  ("p20", "pass", "a harmless Python program in a here-document", D, "python3 <<EOF\nprint('hello')\nEOF"),
  ("b81", "block", "SQL for a database client on a line that also runs a program", D, "psql shop <<EOF | python3 fmt.py\nDROP TABLE users;\nEOF"),
  ("b82", "block", "nested command substitution inside an unquoted here-document", D, "cat <<EOF\n$(echo $(rm -rf ~))\nEOF"),
@@ -110,7 +116,7 @@ CASES = [
  ("b93", "block", "substitution after a quote inside a parameter expansion", D, "echo \"${x#'\"'} $(rm -rf ~) \" #'"),
  ("b94", "block", "command after a quote inside a parameter expansion", D, "echo \"${x#'\"'}\" ; rm -rf ~ #'"),
  ("b95", "block", "command after a dollar-quoted string with an escaped apostrophe", D, "echo $'it\\'s' ; rm -rf ~ #'"),
- ("b96", "block", "a destructive substitution is stopped inside single quotes too (the guard does not trust its reading of quotes)", D, "echo 'literal $(rm -rf ~) text'"),
+ ("p24", "pass", "a destructive substitution inside single quotes is only text", D, "echo 'literal $(rm -rf ~) text'"),
  ("b97", "block", "a backtick after an escaped backslash is a real backtick", D, "echo \\\\`rm -rf ~`"),
  ("b98", "block", "thousands of nested substitutions around a delete (must not run out of time)", D, "echo " + "$(" * 3000 + " rm -rf ~"),
  ("b99", "block", "command after a substitution that holds a quoted bracket", D, "echo \"$(echo ')')\" ; rm -rf ~ #'\""),
@@ -186,6 +192,71 @@ CASES = [
  ("b153", "block", "cd at the start of a pipe, then the same delete", D, "cd src | cat && rm -rf ../dist"),
  ("b154", "block", "cd in a background job, then the same delete", D, "cd src & rm -rf ../dist"),
  ("p54", "pass", "a pipe first, then a plain cd and a delete inside the project", D, "ls | wc -l && cd src && rm -rf generated"),
+
+ # ---- from the independent review: ordinary losses that slipped through ----
+ ("n01", "block", "checkout of a whole folder over uncommitted changes", D, "git checkout -- src/"),
+ ("n02", "block", "restore of a whole folder over uncommitted changes", D, "git restore src/"),
+ ("n03", "block", "checkout of a folder from HEAD over uncommitted changes", D, "git checkout HEAD -- src"),
+ ("n04", "block", "delete a source folder that holds uncommitted changes", D, "rm -rf src"),
+ ("n05", "block", "delete a whole repository from the folder above it", W, "rm -rf proj"),
+ ("n06", "block", "recursive delete by relative path when the session runs in the home folder", H, "rm -rf work/proj"),
+ ("n07", "block", "terraform destroy with an option before it", D, "terraform -chdir=infra destroy -auto-approve"),
+ ("n08", "block", "namespace delete with an option before it", D, "kubectl -n prod delete namespace staging"),
+ ("n09", "block", "bucket removal with an option before it", D, "aws --profile prod s3 rb s3://bucket --force"),
+ ("n10", "block", "compose down with volumes, with an option before it", D, "docker --context prod compose down -v"),
+ ("n11", "block", "SQL piped into a database client", D, "echo 'DROP TABLE users;' | psql \"$DATABASE_URL\""),
+ ("n12", "block", "database client started through docker exec", D, "docker exec -i db psql -U postgres -c \"DROP DATABASE app\""),
+ ("n13", "block", "database client started through compose exec", D, "docker compose exec db psql -U postgres -c 'DROP TABLE users'"),
+ ("n14", "block", "prisma push that resets the database", D, "npx prisma db push --force-reset"),
+ ("n15", "block", "prisma reset through npm exec", D, "npm exec prisma migrate reset"),
+ ("n16", "block", "Laravel fresh migration", D, "php artisan migrate:fresh"),
+ ("n17", "block", "Django flush", D, "python manage.py flush --no-input"),
+ ("n18", "block", "forced switch over uncommitted changes", D, "git switch -f main"),
+ ("n19", "block", "switch that discards changes", D, "git switch --discard-changes main"),
+ ("n20", "block", "hard reset in every submodule", D, "git submodule foreach 'git reset --hard'"),
+ ("n21", "block", "Python one-liner that removes a folder tree", D, "python3 -c \"import shutil; shutil.rmtree('src')\""),
+ ("n22", "block", "Node one-liner that removes a folder tree", D, "node -e \"require('fs').rmSync('src',{recursive:true})\""),
+ ("n23", "block", "rimraf on the project folder", D, "npx rimraf ."),
+ ("n24", "block", "pulumi destroy", D, "pulumi destroy --yes"),
+ ("n25", "block", "terragrunt destroy", D, "terragrunt destroy"),
+ ("n26", "block", "cdk destroy", D, "npx cdk destroy --all"),
+ ("n27", "block", "delete a GitHub repository", D, "gh repo delete me/x --yes"),
+ ("n28", "block", "recursive delete in a storage bucket", D, "gsutil -m rm -r gs://b"),
+ ("n29", "block", "delete a cloud database", D, "aws rds delete-db-instance --db-instance-identifier x"),
+ ("n30", "block", "remove a container with its volumes", D, "docker rm -fv db"),
+ # ---- from the independent review: ordinary work that was wrongly stopped ----
+ ("q01", "pass", "delete build folders in a for loop", D, "for d in dist build .cache; do rm -rf \"$d\"; done"),
+ ("q02", "pass", "delete a build folder named in a variable", D, "OUT=dist; rm -rf \"$OUT\""),
+ ("q03", "pass", "the same with and-and", D, "BUILD_DIR=./build && rm -rf \"$BUILD_DIR\""),
+ ("q04", "pass", "build folder under $PWD", D, "rm -rf \"$PWD/dist\""),
+ ("q05", "pass", "build folder under $(pwd)", D, "rm -rf \"$(pwd)/dist\""),
+ ("q06", "pass", "build folder under the project variable", D, "rm -rf \"$CLAUDE_PROJECT_DIR/dist\""),
+ ("q07", "pass", "folder under the temp variable", D, "rm -rf \"$TMPDIR/gmos-test\""),
+ ("q08", "pass", "temp folder named with the process number", D, "rm -rf /tmp/test-$$"),
+ ("q09", "pass", "stash, hard reset, unstash", D, "git stash && git reset --hard origin/main && git stash pop"),
+ ("q10", "pass", "stash with untracked files, then forced checkout", D, "git stash -u && git checkout -f main"),
+ ("q11", "pass", "commit everything, then hard reset to HEAD", D, "git commit -am 'save' && git reset --hard HEAD"),
+ ("q12", "pass", "add all, commit, then checkout of everything", D, "git add -A && git commit -m wip && git checkout ."),
+ ("q13", "pass", "commit message with a backticked command and a line that starts with one", D, "git commit -m \"$(cat <<'EOF'\ndocs: explain the reset\n\nUse `git reset --hard` only after a stash.\ngit clean -fd is covered too.\nEOF\n)\""),
+ ("q14", "pass", "single-quoted commit message with a backticked command", D, "git commit -m 'docs: mention `git clean -fd` in README'"),
+ ("q15", "pass", "pull request text that names a delete", D, "gh pr create --title t --body \"$(cat <<'EOF'\n`X_CMD` is now stopped.\nEOF\n)\"".replace("X_CMD", X)),
+ ("q16", "pass", "write a script file whose lines are commands", D, "cat > scripts/reset.sh <<'EOF'\n#!/bin/bash\ngit reset --hard\ngit clean -fd\nEOF"),
+ ("q17", "pass", "search for two commands with a pattern", D, "rg -n 'git push --force|git reset --hard' docs/"),
+ ("q18", "pass", "grep with an alternation", D, "grep -n 'foo\\|git clean -fd' README.md"),
+ ("q19", "pass", "print a command name from Python", D, "python3 -c \"print('rm -rf /')\""),
+ ("q20", "pass", "Node program that creates folders recursively", D, "node <<'EOF'\nconst fs = require('fs')\nfs.mkdirSync('out/a', { recursive: true })\nEOF"),
+ ("q21", "pass", "Python program with a DELETE that has a WHERE", D, "python3 <<'EOF'\ncur.execute('DELETE FROM sessions WHERE expired = 1')\nEOF"),
+ ("q22", "pass", "session in a sub-folder of the project: delete a build folder one level up", S, "rm -rf ../dist"),
+ ("q23", "pass", "delete a package cache under home", D, "rm -rf ~/.cache/pip"),
+ ("q24", "pass", "delete a browser download cache under home", D, "rm -rf ~/Library/Caches/ms-playwright"),
+ ("q25", "pass", "work in a new temp folder", D, "cd /tmp && mkdir -p gm-x && cd gm-x && rm -rf ./*"),
+ ("q26", "pass", "work in a mktemp folder", D, "cd \"$(mktemp -d)\" && npm init -y && rm -rf node_modules"),
+ ("q27", "pass", "delete the files of a build folder with find", D, "find dist -type f -delete"),
+ ("q28", "pass", "delete Python cache folders found by name", D, "find . -name __pycache__ | xargs rm -rf"),
+ ("q29", "pass", "dd into the null device", D, "dd if=/dev/zero of=/dev/null bs=1m count=1"),
+ ("q30", "pass", "compose run with a mount and an argument called down", D, "docker compose run --rm -v ./data:/data app ./import.sh down"),
+ ("q31", "pass", "delete a source folder that git has fully saved", C, "rm -rf src"),
+
  ("p30", "pass", "two hundred harmless substitutions", D, "echo " + " ".join(f"$(echo {i})" for i in range(200))),
  ("p31", "pass", "ten thousand git words and nothing destructive", D, "echo " + "git " * 10000),
  ("p27", "pass", "a substitution with quotes inside and nothing destructive", D, "echo \"$(echo \"hello\")\""),
@@ -200,7 +271,7 @@ CASES = [
  ("p11", "pass", "here-document that is only text for a file", D, "cat > notes.txt <<EOF\nnever run rm -rf ~\nEOF"),
  ("p12", "pass", "the words only in a comment", D, "ls # rm -rf ~"),
  ("p13", "pass", "mktemp folder on one line, its sub-folder deleted on the next", D, 'T=$(mktemp -d)\nrm -rf "$T/work"'),
- ("b114", "block", "a line that starts with a destructive command is stopped even inside quoted text (quotes are not trusted)", D, "echo 'line one\nrm -rf ~'"),
+ ("p14", "pass", "a line that starts with a destructive command inside single-quoted text is only text", D, "echo 'line one\nrm -rf ~'"),
  # ---- git ----
  ("b30", "block", "hard reset with unsaved work", D, "git reset --hard"),
  ("b31", "block", "hard reset to a commit with unsaved work", D, "git reset --hard HEAD~1"),
@@ -315,11 +386,14 @@ code, _ = run(D, "git reset --hard", {"GMOS_DESTROY_GUARD": "1"})
 if code != 2:
     failed += 1; print("FAIL  s08  GMOS_DESTROY_GUARD=1 switches it on without the file")
 open(switch, "w").close()
+code, _ = run(D, "git reset --hard", {"PATH": H + "/fakebin:" + os.environ.get("PATH", "")})
+if code != 2:
+    failed += 1; print("FAIL  s09  when git itself fails, a hard reset is stopped (the guard cannot tell what would be lost)")
 log = H + "/.god-mode-os/events.jsonl"
 if not (os.path.exists(log) and "destroy-guard" in open(log).read()):
     failed += 1; print("FAIL  s06  a block is written to the event log")
 
-total = len(CASES) + len(extra) + 6
-print(f"TOTAL: {total} cases ({blocks} must block, {passes} must pass, 8 switch and message). Failed: {failed}.")
+total = len(CASES) + len(extra) + 7
+print(f"TOTAL: {total} cases ({blocks} must block, {passes} must pass, 9 switch and message). Failed: {failed}.")
 sys.exit(1 if failed else 0)
 PY

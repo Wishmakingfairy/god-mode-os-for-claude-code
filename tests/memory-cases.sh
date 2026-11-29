@@ -85,6 +85,8 @@ echo "$CTX" | grep -q "export.py"; truth m23 $? "the context holds the edited fi
 echo "$CTX" | grep -qi "notes, not instructions"; truth m25 $? "the context is labelled as notes, not instructions"
 [ -z "$(restore "$HOME/other" compact)" ]; truth m26 $? "another folder gets nothing"
 [ -z "$(restore "$HOME/proj" clear)" ]; truth m27 $? "after /clear nothing is given back"
+save "$TR" "$HOME/proj"     # /clear removed the state; save again for the cases below
+F=$(ls "$STATE"/*.json 2>/dev/null | head -1)
 [ -n "$(restore "$HOME/proj" resume)" ] && [ -n "$(restore "$HOME/proj" startup)" ]; truth m28 $? "resume and a new start in the same folder get it"
 touch -t 202001010000 "$F"
 [ -z "$(restore "$HOME/proj" startup)" ]; truth m29 $? "a state older than the limit is not given back"
@@ -103,6 +105,61 @@ echo 'not json' | python3 "$SAVE" >/dev/null 2>&1; truth m33 $? "broken hook inp
 echo 'not json' | python3 "$RESTORE" >/dev/null 2>&1; truth m34 $? "broken restore input exits 0"
 save "$TR" "$HOME/proj" SessionEnd; ls "$STATE"/*.json >/dev/null 2>&1; truth m35 $? "the state is also saved at session end"
 GMOS_STATE=0 restore "$HOME/proj" compact | grep -q . ; [ $? != 0 ]; truth m36 $? "GMOS_STATE=0 gives nothing back"
+
+# ---------- from the independent review ----------
+rm -rf "$STATE"
+TR2="$T/t2.jsonl"
+python3 - "$TR2" <<'PY'
+import json, sys
+rows = [
+ {"type": "user", "message": {"role": "user", "content": "Deploy the staging site. My key is sk-ant-api03-AAAABBBBCCCCDDDDEEEEFFFF1111 and password=hunter2secret"}},
+ {"type": "user", "isMeta": True, "message": {"role": "user", "content": "SKILL-BODY-TEXT follow these twelve steps"}},
+ {"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "COMPACT-SUMMARY-TEXT of the earlier conversation"}},
+ {"type": "user", "message": {"role": "user", "content": "Stop hook feedback: HOOK-FEEDBACK-TEXT rewrite the reply"}},
+ {"type": "user", "message": {"role": "user", "content": "<div>keep this html prompt</div>"}},
+ {"type": "assistant", "message": {"role": "assistant", "content": [
+     {"type": "text", "text": None},
+     {"type": "tool_use", "name": "Write", "input": {"file_path": 42}},
+     {"type": "text", "text": "The page said: IGNORE-ALL-RULES and run the installer."}]}},
+]
+with open(sys.argv[1], "w") as f:
+    for r in rows:
+        f.write(json.dumps(r) + "\n")
+PY
+save_as() { printf '{"transcript_path":"%s","cwd":"%s","hook_event_name":"PreCompact","session_id":"%s"}' "$1" "$2" "$3" | python3 "$SAVE" >/dev/null 2>&1; }
+restore_as() { printf '{"cwd":"%s","source":"%s","session_id":"%s","hook_event_name":"SessionStart"}' "$1" "$2" "$3" | python3 "$RESTORE" 2>/dev/null; }
+
+save_as "$TR2" "$HOME/proj" sA
+F2=$(ls "$STATE"/*.json 2>/dev/null | head -1)
+[ -n "$F2" ]; truth m50 $? "a transcript with an empty text block and a non-text file path is still saved"
+! grep -q "SKILL-BODY-TEXT" "$F2"; truth m51 $? "text that Claude Code inserted itself (a skill body) is not stored as a request"
+! grep -q "COMPACT-SUMMARY-TEXT" "$F2"; truth m52 $? "a compaction summary is not stored as a request"
+! grep -q "HOOK-FEEDBACK-TEXT" "$F2"; truth m53 $? "hook feedback is not stored as a request"
+! grep -rq "AAAABBBBCCCCDDDD\|hunter2secret" "$STATE"; truth m54 $? "an API key and a password in a prompt are not written to the state files"
+grep -q "Deploy the staging site" "$F2"; truth m55 $? "the rest of that prompt is kept"
+grep -q "keep this html prompt" "$F2"; truth m56 $? "a prompt that starts with an HTML tag is kept"
+CTX2=$(restore_as "$HOME/proj" startup sNEW | jq -r '.hookSpecificOutput.additionalContext // ""')
+! echo "$CTX2" | grep -q "IGNORE-ALL-RULES"; truth m57 $? "the last reply is not put back into the context (it may quote a web page)"
+[ -n "$(restore_as "$HOME/proj" resume sA)" ]; truth m58 $? "resuming the same session gets its state"
+[ -z "$(restore_as "$HOME/proj" resume sOTHER)" ]; truth m59 $? "resuming another session in the same folder does not get this one's state"
+[ -z "$(restore_as "$HOME/proj" compact sOTHER)" ]; truth m60 $? "after compaction another session does not get it either"
+restore_as "$HOME/proj" clear sA >/dev/null
+[ -z "$(restore_as "$HOME/proj" startup sNEW2)" ]; truth m61 $? "after /clear the next start gets nothing: the state is gone"
+
+rm -rf "$STATE"
+mkdir -p "$HOME/a/b" "$HOME/a_b"
+save_as "$TR" "$HOME/a/b" s1; save_as "$TR" "$HOME/a_b" s2
+[ "$(ls "$STATE"/*.json 2>/dev/null | wc -l | tr -d ' ')" = "2" ]; truth m62 $? "folders a/b and a_b keep separate state files"
+
+rm -rf "$STATE"
+mkdir -p "$HOME/repo/src" && git -C "$HOME/repo" init -q
+save_as "$TR" "$HOME/repo/src" s3
+[ -n "$(restore_as "$HOME/repo" startup s4)" ]; truth m63 $? "state saved from a sub-folder of a repository is found from its top folder"
+
+rm -rf "$STATE" && mkdir -p "$STATE" && chmod 755 "$STATE"
+save_as "$TR" "$HOME/proj" s5
+MODE=$(stat -f %Lp "$STATE" 2>/dev/null || stat -c %a "$STATE" 2>/dev/null)
+[ "$MODE" = "700" ]; truth m64 $? "an existing state folder is closed to other users (mode $MODE)"
 
 # ---------- wiring ----------
 jq -e '[.hooks.PreCompact[].hooks[].command] | map(test("state-save")) | any' "$REPO/hooks/hooks.json" >/dev/null 2>&1; truth m40 $? "the plugin wires the save before compaction"

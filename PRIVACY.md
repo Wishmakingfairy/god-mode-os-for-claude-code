@@ -35,11 +35,18 @@ is simple: **by default it makes no external network calls and sends your data n
 
 ## What the session state holds
 
-`state-save` writes two files per project folder into `~/.god-mode-os/state/`: your first
+`state-save` writes two files per project into `~/.god-mode-os/state/`: your first
 request, your last few requests, the open to-dos, the paths of edited files and the end of the
-last reply. They contain text you typed, so they are created with mode 600 (readable by you
-only) and never inside a project. Delete the folder at any time. `GMOS_STATE=0` turns the
-feature off.
+last reply. They contain text you typed, so they are created with mode 600 in a folder with mode 700
+(readable by you only) and never inside a project. Text that Claude Code inserted itself (skill
+bodies, compaction summaries, hook feedback) and tool output are not stored as requests.
+Strings that look like secrets (API keys, tokens, private keys, `password=...`) are replaced by
+`[redacted]` before anything is written. That catches the common shapes, not every secret.
+
+At the next session start only your requests, the to-do list and the file paths are given back
+to Claude. The end of the last reply stays in the `.md` file for you to read and is not given
+back, because a reply can quote a web page. `/clear` deletes the saved state for that project.
+Delete the folder at any time. `GMOS_STATE=0` turns the feature off.
 
 ## Auditing it yourself
 
