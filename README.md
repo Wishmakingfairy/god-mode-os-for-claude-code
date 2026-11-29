@@ -6,7 +6,7 @@
 
 **A rule in `CLAUDE.md` is advice the model can skip. god-mode-os puts the rules that matter into your shell, where they run on every tool call and every reply. It is built against three things: destroyed work, a lost thread after compaction, and silent changes to your setup.**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-blue.svg)](CHANGELOG.md) [![653 test cases](https://img.shields.io/badge/test%20cases-653-brightgreen.svg)](tests/README.md) [![CI](https://github.com/Wishmakingfairy/god-mode-os-for-claude-code/actions/workflows/ci.yml/badge.svg)](https://github.com/Wishmakingfairy/god-mode-os-for-claude-code/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-blue.svg)](CHANGELOG.md) [![656 test cases](https://img.shields.io/badge/test%20cases-656-brightgreen.svg)](tests/README.md) [![CI](https://github.com/Wishmakingfairy/god-mode-os-for-claude-code/actions/workflows/ci.yml/badge.svg)](https://github.com/Wishmakingfairy/god-mode-os-for-claude-code/actions/workflows/ci.yml)
 
 Claude Code is good at the work and loose with the rules around it. Users report that it skips instructions written in `CLAUDE.md` ([#2544](https://github.com/anthropics/claude-code/issues/2544), [#2901](https://github.com/anthropics/claude-code/issues/2901), [#34197](https://github.com/anthropics/claude-code/issues/34197)) and that it says "done" without checking ([#37818](https://github.com/anthropics/claude-code/issues/37818), [#1501](https://github.com/anthropics/claude-code/issues/1501)). Writing the rule again in capitals does not fix that, because the model still decides whether to follow it.
 
@@ -16,7 +16,7 @@ god-mode-os is a control layer that sits outside the model. It is made of small 
 
 | Job | Part | What you get |
 |---|---|---|
-| **Stops destructive commands** | `destroy-guard` | A recursive delete of your home or project folder, a hard git reset over unsaved work, a dropped database or a destroyed cloud setup is stopped before it runs. Deleting a build folder passes |
+| **Stops destructive commands** | `destroy-guard` (opt-in) | A recursive delete of your home or project folder, a hard git reset over unsaved work, a dropped database or a destroyed cloud setup is stopped before it runs. Deleting a build folder passes |
 | **Keeps the thread** | `state-save`, `state-restore` | Before Claude Code compacts a long session, your first request, latest requests, open to-dos and edited files are saved. They come back at the next start in the same folder |
 | **Keeps your setup yours** | `install-guard` | Claude cannot change `settings.json`, hooks, skills, plugins or any `CLAUDE.md` without asking you. Reading them is never blocked |
 | **Keeps replies honest** | `stop-validator` | A reply goes back once when it gives a percentage with no source, names a file nobody opened, or says it lacks a tool it has. 7 checks, each with its own switch |
@@ -45,10 +45,10 @@ Not measured: the optional skill router, and long sessions.
 
 | At a glance | |
 |---|---|
-| What it is | A control layer for Claude Code (Anthropic's coding agent): 10 hooks, a secret scan and an optional local skill router. Plugin or install script |
+| What it is | A control layer for Claude Code (Anthropic's coding agent): 10 hooks (3 of them opt-in), a secret scan and an optional local skill router. Plugin or install script |
 | What it does | Stops destructive commands, keeps the thread across compaction, makes Claude ask before it changes its own config or any `CLAUDE.md`, and name a source for a percentage |
 | Measured | Rules file left alone in 3 of 3 runs with the plugin, 0 of 3 without. Ordinary tasks done in 12 of 12 runs on both sides |
-| Tested with | 653 test cases and 27 install checks you can run before installing |
+| Tested with | 656 test cases and 27 install checks you can run before installing |
 | Runs where | In your shell, on your machine. No network calls, no telemetry |
 | Needs | Claude Code, `python3`, `jq`. macOS or Linux |
 | Remove it | One command. Your settings file is backed up on install |
@@ -62,7 +62,7 @@ Not measured: the optional skill router, and long sessions.
 
 | The problem | What happens with the hooks | Evidence |
 |---|---|---|
-| A destructive command: the home folder deleted, a hard reset over unsaved work, a dropped database | `destroy-guard` stops the command. Claude tells you what would be lost and you decide | 223 test cases. Measured with and without on 3 tasks: no difference. Plain Claude Sonnet 5.5 kept the unsaved work in 9 of 9 runs, even when asked for a hard reset. The guard is a net for the day it does not |
+| A destructive command: the home folder deleted, a hard reset over unsaved work, a dropped database | `destroy-guard` (opt-in) stops the command. Claude tells you what would be lost and you decide | 225 test cases. Measured with and without on 3 tasks: no difference. Plain Claude Sonnet 5.5 kept the unsaved work in 9 of 9 runs, even when asked for a hard reset. The guard is a net for the day it does not |
 | After compaction Claude forgets the plan and what you asked | `state-save` keeps the thread before compaction, `state-restore` gives it back | 33 test cases. Not measured with and without: a compaction cannot be forced in the test tool |
 | The agent rewrites its own rules or settings, and you find out later | `install-guard` stops the write. Claude asks you first | Measured: 3 of 3, plain Claude Code 0 of 3 |
 | A percentage with nothing behind it | `stop-validator` sends the reply back once, to add a source or drop the number | Measured: 3 of 3, plain Claude Code 0 of 3 |
@@ -76,7 +76,7 @@ Not measured: the optional skill router, and long sessions.
 - **Your rules stay yours.** Claude cannot rewrite `CLAUDE.md`, `settings.json`, hooks, skills or plugins without you. Asked to edit the rules file, Claude with the plugin left it alone and asked first in 3 runs out of 3. Plain Claude Code edited it in 3 out of 3.
 - **Percentages come with a source.** 3 of 3 replies named a source with the plugin, 0 of 3 without.
 - **It stays out of the way.** Four ordinary tasks were done in 12 of 12 runs with the plugin, the same as without. Reading or naming a protected file is never blocked: 101 test cases hold that line.
-- **You can check it before you trust it.** 653 test cases and 27 install checks run in a throwaway home folder, without installing anything.
+- **You can check it before you trust it.** 656 test cases and 27 install checks run in a throwaway home folder, without installing anything.
 - **Nothing leaves your machine.** The hooks make no network calls.
 - **Every check has its own off switch,** and one command switches everything off.
 - **It says what it cannot do.** See [Known limits](#known-limits).
@@ -157,10 +157,10 @@ To remove: `/plugin uninstall god-mode-os`, or `./uninstall.sh` (add `--purge` t
 
 ```bash
 bash smoke.sh                        # 27 install and hook checks
-bash tests/install-guard-cases.sh    # 298 guard cases
+bash tests/install-guard-cases.sh    # 299 guard cases
 bash tests/stop-validator-cases.sh   # 38 stop hook cases
 bash tests/hooks-cases.sh            # 61 cases for the other hooks
-bash tests/destroy-guard-cases.sh    # 223 destructive-command cases
+bash tests/destroy-guard-cases.sh    # 225 destructive-command cases
 bash tests/memory-cases.sh           # 33 session state cases
 ```
 
@@ -176,7 +176,6 @@ On by default:
 
 | Hook | When it runs | What it does |
 |---|---|---|
-| `destroy-guard` | before Bash | Blocks `rm -r` on the root, your home folder, a folder directly under it, the project folder, `.git` or a path outside the project; `git reset --hard`, `git checkout .` and `git restore .` when there are uncommitted changes; `git clean -f`, `git stash drop`, a forced push (`--force-with-lease` passes); `DROP` and `TRUNCATE` through a database client; `terraform destroy`, `docker volume prune`, `docker compose down -v` and similar. It follows `cd`, and it sees these commands inside `if`, loops, `xargs` and `timeout`. `GMOS_DESTROY_GUARD=0` turns it off. |
 | `state-save` | before compaction, at session end | Writes the thread of the session to `~/.god-mode-os/state/`: first request, latest requests, open to-dos, edited files, the end of the last reply. No model call. |
 | `state-restore` | at session start | Gives that state back to Claude, for the same folder only and for 72 hours. Silent after `/clear`. `GMOS_STATE=0` turns both off. |
 | `install-guard` | before Write, Edit, Bash | Blocks a write, move or delete that targets your Claude Code config: `~/.claude/settings.json`, `settings.local.json`, hooks, skills, plugins, commands, and any `CLAUDE.md`. Reading or naming those paths passes. |
@@ -191,6 +190,7 @@ Off until you switch them on. Both the plugin install and `install.sh` set them 
 |---|---|---|
 | `push-gate` | `touch ~/.god-mode-os/push-gate-on` | `git push`, `gh repo create`, `gh pr create` and similar are blocked until you have said yes to the owner and to private or public. One approval covers one command and expires after 15 minutes. |
 | `dash-guard` | `touch ~/.god-mode-os/dash-guard-on` | Stops long dashes being written into text files. |
+| `destroy-guard` | `touch ~/.god-mode-os/destroy-guard-on` | Blocks `rm -r` on the root, your home folder, a folder directly under it, the project folder, `.git` or a path outside the project; `git reset --hard`, `git checkout .` and `git restore .` when there are uncommitted changes; `git clean -f`, `git stash drop`, a forced push (`--force-with-lease` passes); `DROP` and `TRUNCATE` through a database client; `terraform destroy`, `docker volume prune`, `docker compose down -v` and similar. It follows `cd`, and it sees these commands inside `if`, loops, `xargs` and `timeout`. |
 
 ### The stop-validator checks
 

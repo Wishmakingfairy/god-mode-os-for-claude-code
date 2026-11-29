@@ -4,7 +4,7 @@
 
 ### Added
 
-- `destroy-guard` hook, on by default. Stops a recursive delete of the home folder, the project folder or a path outside the project, a hard git reset or `checkout .` over uncommitted work, `git clean -f`, `git stash drop`, a forced push, dropped databases and tables, `terraform destroy` and similar. Deleting a build folder inside the project passes. Off switch: `GMOS_DESTROY_GUARD=0`. 223 test cases.
+- `destroy-guard` hook, off by default (switch: `touch ~/.god-mode-os/destroy-guard-on`). Stops a recursive delete of the home folder, the project folder or a path outside the project, a hard git reset or `checkout .` over uncommitted work, `git clean -f`, `git stash drop`, a forced push, dropped databases and tables, `terraform destroy` and similar. Deleting a build folder inside the project passes. 225 test cases.
 - Session state: `state-save` keeps the first request, the latest requests, the open to-dos, the edited files and the end of the last reply before compaction and at session end. `state-restore` gives them back at the next session start in the same folder. No model call, local files only. Off switch: `GMOS_STATE=0`. 33 test cases.
 
 - Installable as a Claude Code plugin (`.claude-plugin/`, `hooks/hooks.json`), next to `install.sh`.
@@ -13,7 +13,7 @@
 - `push-gate` hook, off by default. When switched on, a publish command (`git push`, `gh repo create`, `gh pr create` and similar) needs a fresh, single-use approval that names the owner and the visibility.
 - `dash-guard` hook, off by default. Stops long dashes being written into files.
 - `install.sh` and `uninstall.sh` now set up and remove `push-gate` and `dash-guard` too, so the script and the plugin install give the same hooks.
-- Test suites in `tests/`: 298 guard cases, 38 stop-validator cases, 61 cases for the small hooks. They are not in CI yet.
+- Test suites in `tests/`: 299 guard cases, 38 stop-validator cases, 61 cases for the small hooks. They are not in CI yet.
 - `evals/`: 9 with/without cases for `claude plugin eval`.
 
 ### Changed

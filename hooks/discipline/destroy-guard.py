@@ -14,7 +14,8 @@
 #     mkfs, dd onto a device
 # Deleting a build folder inside the project, a temp folder, or single files passes.
 #
-# Off switch: GMOS_DESTROY_GUARD=0. Honors the kill switch and GMOS_ADMIN_OVERRIDE=1.
+# Opt-in. Switch it on:  touch ~/.god-mode-os/destroy-guard-on   (or set GMOS_DESTROY_GUARD=1)
+# GMOS_DESTROY_GUARD=0 forces it off. Honors the kill switch and GMOS_ADMIN_OVERRIDE=1.
 # It reads words, not intent. A command hidden in a script file, an alias or a variable gets
 # past it. A command it cannot check in full (unbalanced quotes, too long, too nested, an error
 # inside the guard) is stopped when it holds one of the destructive words, and passes otherwise.
@@ -894,7 +895,10 @@ def log(reason):
 def main():
     if os.path.exists(KILL_SWITCH) or os.environ.get('GMOS_ADMIN_OVERRIDE') == '1':
         return 0
-    if os.environ.get('GMOS_DESTROY_GUARD') == '0':
+    setting = os.environ.get('GMOS_DESTROY_GUARD')
+    if setting == '0':
+        return 0
+    if setting != '1' and not os.path.exists(os.path.join(GMOS_HOME, 'destroy-guard-on')):
         return 0
     data = json.load(sys.stdin)
     if data.get('tool_name') != 'Bash':
@@ -933,7 +937,7 @@ def main():
             "It is a safety gate, not a missing capability. To proceed:\n"
             "  1. Tell the user exactly what would be removed and why you want to.\n"
             "  2. If they agree, THEY run it: typing `! <command>` in Claude Code runs it in their own shell.\n"
-            "  Switch for this guard: GMOS_DESTROY_GUARD=0 in the environment Claude Code starts in.\n")
+            "  The user can switch this guard off: rm ~/.god-mode-os/destroy-guard-on\n")
         return 2
     return 0
 

@@ -125,7 +125,7 @@ install_discipline() {
         register_hook "PreToolUse" "$CC_HOOKS_DIR/dash-guard.py" python3
     fi
     # Stops destructive shell commands (recursive delete of home or project, hard reset over
-    # unsaved work, dropped databases). On by default; GMOS_DESTROY_GUARD=0 turns it off.
+    # unsaved work, dropped databases). Opt-in: it does nothing until ~/.god-mode-os/destroy-guard-on exists.
     if link_hook "$GMOS_REPO/hooks/discipline/destroy-guard.py"; then
         register_hook "PreToolUse" "$CC_HOOKS_DIR/destroy-guard.py" python3
     fi

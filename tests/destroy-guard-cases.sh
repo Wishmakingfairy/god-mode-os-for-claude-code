@@ -17,6 +17,8 @@ export HOME="$T/home"
 for v in $(env | grep -oE '^GMOS_[A-Z_]+'); do unset "$v"; done
 
 # Two git projects: one with unsaved work, one clean. One plain folder.
+# The guard is off until switched on. Every case below runs with the switch on.
+mkdir -p "$HOME/.god-mode-os" && touch "$HOME/.god-mode-os/destroy-guard-on"
 mkdir -p "$HOME/.claude" "$HOME/dirty/src" "$HOME/clean/src" "$HOME/plain" "$HOME/Documents"
 for p in dirty clean; do
     git -C "$HOME/$p" init -q
@@ -304,11 +306,20 @@ if not (code == 2 and "DESTROY GUARD" in err and "git stash" in err):
 code, err = run(D, "this is not ' valid shell")
 if code != 0:
     failed += 1; print("FAIL  s05  a command the guard cannot parse passes (fail open)")
+switch = H + "/.god-mode-os/destroy-guard-on"
+os.remove(switch)
+code, _ = run(D, "git reset --hard")
+if code != 0:
+    failed += 1; print("FAIL  s07  without its switch file the guard is off")
+code, _ = run(D, "git reset --hard", {"GMOS_DESTROY_GUARD": "1"})
+if code != 2:
+    failed += 1; print("FAIL  s08  GMOS_DESTROY_GUARD=1 switches it on without the file")
+open(switch, "w").close()
 log = H + "/.god-mode-os/events.jsonl"
 if not (os.path.exists(log) and "destroy-guard" in open(log).read()):
     failed += 1; print("FAIL  s06  a block is written to the event log")
 
-total = len(CASES) + len(extra) + 4
-print(f"TOTAL: {total} cases ({blocks} must block, {passes} must pass, 6 switch and message). Failed: {failed}.")
+total = len(CASES) + len(extra) + 6
+print(f"TOTAL: {total} cases ({blocks} must block, {passes} must pass, 8 switch and message). Failed: {failed}.")
 sys.exit(1 if failed else 0)
 PY
