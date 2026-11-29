@@ -228,7 +228,7 @@ done
 # ════════════════════════════════════════════════════════════════════
 echo ""
 echo "[hard] CLAIM 10: 'The README images exist'"
-for img in banner.png results.png lifecycle.png proof.png; do
+for img in banner.png results.png lifecycle.png proof.png problems.png demo.png; do
     [ -f "$REPO/docs/$img" ] && ok "docs/$img present" "checked the file" \
                              || no "docs/$img is missing"
 done

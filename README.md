@@ -15,24 +15,39 @@ god-mode-os is a set of small bash and Python hooks for Claude Code. Rules writt
 | What it is | 7 hooks for Claude Code (Anthropic's coding agent), as a plugin or an install script |
 | What it does | Claude asks before it changes its own config or any `CLAUDE.md`, and names a source when it gives a percentage |
 | Measured | Rules file left alone in 3 of 3 runs with the plugin, 0 of 3 without. Ordinary tasks done in 12 of 12 runs on both sides |
-| Tested with | 397 test cases and 25 install checks you can run before installing |
+| Tested with | 397 test cases and 27 install checks you can run before installing |
 | Runs where | In your shell, on your machine. No network calls, no telemetry |
 | Needs | Claude Code, `python3`, `jq`. macOS or Linux |
 | Remove it | One command. Your settings file is backed up on install |
 | License | MIT |
+
+## The problems it is built for
+
+<p align="center">
+  <img src="docs/problems.png" alt="Four problems and what happens instead: the agent rewrites its own rules, install-guard stops the write and Claude asks first, 3 of 3 against 0 of 3; a percentage with nothing behind it, stop-validator sends the reply back once, 3 of 3 against 0 of 3; a push before you said yes, the opt-in push-gate waits for an approval, test cases only; guardrails that get in the way, reading always passes and every check has a switch, 12 of 12 ordinary tasks done" width="100%">
+</p>
+
+| The problem | What happens with the hooks | Evidence |
+|---|---|---|
+| The agent rewrites its own rules or settings, and you find out later | `install-guard` stops the write. Claude asks you first | Measured: 3 of 3, plain Claude Code 0 of 3 |
+| A percentage with nothing behind it | `stop-validator` sends the reply back once, to add a source or drop the number | Measured: 3 of 3, plain Claude Code 0 of 3 |
+| A push, or a repo made public, before you said yes | `push-gate` (opt-in) waits for a fresh approval that names the owner and private or public | Test cases only. Not measured with and without |
+| Claude says it has no tool for something it has | `capability-manifest` tells it at session start what is installed | Not measured |
+| Guardrails that get in the way of ordinary work | Reading a protected file always passes. Every check has its own off switch | Measured: 12 of 12 ordinary tasks done, same as without |
 
 ## Why use it
 
 - **Your rules stay yours.** Claude cannot rewrite `CLAUDE.md`, `settings.json`, hooks, skills or plugins without you. Asked to edit the rules file, Claude with the plugin left it alone and asked first in 3 runs out of 3. Plain Claude Code edited it in 3 out of 3.
 - **Percentages come with a source.** 3 of 3 replies named a source with the plugin, 0 of 3 without.
 - **It stays out of the way.** Four ordinary tasks were done in 12 of 12 runs with the plugin, the same as without. Reading or naming a protected file is never blocked: 101 test cases hold that line.
-- **You can check it before you trust it.** 397 test cases and 25 install checks run in a throwaway home folder, without installing anything.
+- **You can check it before you trust it.** 397 test cases and 27 install checks run in a throwaway home folder, without installing anything.
 - **Nothing leaves your machine.** The hooks make no network calls.
 - **Every check has its own off switch,** and one command switches everything off.
 - **It says what it cannot do.** See [Known limits](#known-limits).
 
 ## Contents
 
+- [The problems it is built for](#the-problems-it-is-built-for)
 - [Does it help? Measured](#does-it-help-measured-with-and-without)
 - [How it works](#how-it-works)
 - [Install](#install)
@@ -71,6 +86,10 @@ Three runs per side is a small sample, on one model, with tasks written by the a
   <img src="docs/lifecycle.png" alt="Where the hooks run: capability-manifest at session start; install-guard, folder-law and the opt-in push-gate and dash-guard before a write or shell command; stop-validator and session-retro at the end of a reply" width="100%">
 </p>
 
+<p align="center">
+  <img src="docs/demo.png" alt="Two examples. Left: Claude tries to edit CLAUDE.md, install-guard prints INSTALL/CONFIG GUARD BLOCK and Claude asks the user first. Right: Claude says it is 40% faster, stop-validator prints STOP VALIDATOR BLOCK and Claude rewrites the reply without the unsourced number" width="100%">
+</p>
+
 Claude Code calls a hook at fixed moments: when a session starts (`SessionStart`), before a tool runs (`PreToolUse`) and when a reply ends (`Stop`). A hook is a small script. When it exits with code 2, Claude Code stops the action and hands the script's message back to Claude. That is the whole mechanism: no model call, no background process.
 
 ## Install
@@ -99,14 +118,14 @@ To remove: `/plugin uninstall god-mode-os`, or `./uninstall.sh` (add `--purge` t
 ### Try it first, without installing
 
 ```bash
-bash smoke.sh                        # 25 install and hook checks
+bash smoke.sh                        # 27 install and hook checks
 bash tests/install-guard-cases.sh    # 298 guard cases
 bash tests/stop-validator-cases.sh   # 38 stop hook cases
 bash tests/hooks-cases.sh            # 61 cases for the other hooks
 ```
 
 <p align="center">
-  <img src="docs/proof.png" alt="Output of bash smoke.sh: 25 verified, 0 warnings, 0 failed" width="80%">
+  <img src="docs/proof.png" alt="Output of bash smoke.sh: 27 verified, 0 warnings, 0 failed" width="80%">
 </p>
 
 All four run in a throwaway home folder and touch nothing of yours. CI runs `smoke.sh`, shellcheck and an install and uninstall dry run on every push, on Linux and macOS. The three case files have run on macOS only so far.
