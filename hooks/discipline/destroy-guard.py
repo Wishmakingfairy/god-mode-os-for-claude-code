@@ -34,9 +34,6 @@ KEYWORDS = {'if', 'then', 'else', 'elif', 'while', 'until', 'do', '!', '{', '(',
 # `xargs rm ...`. The command they start is looked for among their arguments.
 LAUNCHERS = {'timeout', 'gtimeout', 'xargs', 'gxargs', 'stdbuf', 'ionice', 'caffeinate', 'watch',
              'parallel', 'setsid', 'chronic', 'unbuffer', 'flock', 'strace', 'ltrace', 'chroot'}
-# What a launcher may be starting that this guard has rules for.
-TARGETS = {'rm', 'find', 'git', 'dd', 'dropdb', 'terraform', 'tofu', 'docker', 'kubectl', 'aws',
-           'supabase', 'prisma', 'rails', 'rake', 'diskutil', 'eval', 'npx', 'bunx'}
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
 DB_CLIENTS = {'psql', 'mysql', 'mariadb', 'sqlite3', 'sqlcmd', 'clickhouse-client', 'duckdb', 'cockroach',
               'mongosh', 'mongo', 'redis-cli'}
@@ -92,19 +89,35 @@ def is_temp(path):
 
 
 def split_commands(tokens):
-    """Split a token list on shell control operators into simple commands."""
+    """Split a token list on shell control operators into simple commands.
+    Returns (command, joiner): joiner is the operator that follows the command, '' at the end."""
     out, cur = [], []
     for t in tokens:
         # shlex hands back a run of control characters as one token, for example ');'
         if t in ('{', '}') or (t and all(c in ';&|()' for c in t)):
             if cur:
-                out.append(cur)
+                out.append((cur, t))
             cur = []
         else:
             cur.append(t)
     if cur:
-        out.append(cur)
+        out.append((cur, ''))
     return out
+
+
+# Folders the shell may also be in when a command runs. A cd can fail, and then the next
+# command runs where the shell was before, unless the two are joined by '&&'.
+ALSO_IN = {'folders': []}
+
+
+def after_cd(cmd, joiner, cur, also):
+    """(current folder, other possible folders) after this command."""
+    new = follow_cd(cmd, cur)
+    if new == cur:
+        return cur, also
+    if joiner != '&&' and cur not in also:
+        also = (also + [cur])[-6:]
+    return new, also
 
 
 def tokenize(text):
@@ -340,13 +353,17 @@ def blind_check(text, cwd):
     only text, for example inside a quoted here-document. Text that mentions such a command
     in the middle of a sentence passes, because a piece is checked by its first word."""
     plain = text.replace('\\\n', '').replace('\\', '').replace('"', '').replace("'", '')
-    cur = cwd
-    for piece in re.split(r'[;&|\n(){}`]+', plain):
-        words = piece.replace('$', ' $').split()
+    cur, also = cwd, []
+    parts = re.split(r'([;&|\n(){}`]+)', plain)
+    for k in range(0, len(parts), 2):
+        words = parts[k].replace('$', ' $').split()
         words = [w for w in words if w != '$']
         if words:
+            ALSO_IN['folders'] = also
             check_simple(words, cur, text, 0, blind=True)
-            cur = follow_cd(words, cur)
+            joiner = parts[k + 1].strip() if k + 1 < len(parts) else ''
+            cur, also = after_cd(words, joiner, cur, also)
+    ALSO_IN['folders'] = []
 
 
 # Commands that take a here-document as plain text: it goes to a file, a message or a filter.
@@ -408,7 +425,9 @@ _SQL_WORDS = ('drop database', 'drop schema', 'drop table', 'truncate ', 'delete
 def rough(text):
     """A short description of the first destructive thing found in the text, or None."""
     try:
-        text = expand_dollar_quotes(text)
+        expanded = expand_dollar_quotes(text)
+        if expanded != text:
+            text = text + '\n' + expanded       # both spellings
     except Exception:
         pass
     for piece in text.translate(_DROP).translate(_SPLIT).split('\n'):
@@ -509,8 +528,10 @@ def follow_cd(cmd, cur):
     if not targets:
         return HOME
     t = re.sub(r'\$\{?HOME\}?', HOME, targets[0])
-    if t == '-' or '$' in t or '`' in t or '*' in t:
+    if t == '-' or '$' in t or '`' in t or '*' in t or re.match(r'^[+-]\d+$', t):
         return None
+    if os.environ.get('CDPATH') and not t.startswith(('/', './', '../', '~')) and t not in ('.', '..'):
+        return None         # with CDPATH set, a bare name may lead somewhere else
     if t == '~' or t.startswith('~/'):
         t = HOME + t[1:]
     if os.path.isabs(t):
@@ -658,18 +679,18 @@ def check_simple(cmd, cwd, whole, depth, blind=False):
     joined = ' '.join(cmd)
 
     if name in LAUNCHERS:
-        for k, word in enumerate(args):
-            base = os.path.basename(word)
-            if base in TARGETS or base in SHELLS or base in DB_CLIENTS or base.startswith('mkfs'):
-                if name in ('xargs', 'gxargs', 'parallel') and base == 'rm':
-                    flags = [a for a in args[k + 1:] if a.startswith('-')]
-                    if any(a == '--recursive' or (not a.startswith('--') and re.search(r'[rR]', a)) for a in flags):
-                        raise Block(f"{name} feeds rm -r with paths from a pipe. The guard cannot see what would be deleted.",
-                                    "Print the list first, then delete the exact paths.")
-                check_simple(args[k:], cwd, whole, depth, blind)
-                return
+        # The command a launcher starts sits somewhere among its arguments. Each position is
+        # tried as the start of a command, so no list of names has to be complete.
+        for k, word in enumerate(args[:16]):
+            if word.startswith('-'):
+                continue
+            if name in ('xargs', 'gxargs', 'parallel') and os.path.basename(word) == 'rm':
+                flags = [a for a in args[k + 1:] if a.startswith('-')]
+                if any(a == '--recursive' or (not a.startswith('--') and re.search(r'[rR]', a)) for a in flags):
+                    raise Block(f"{name} feeds rm -r with paths from a pipe. The guard cannot see what would be deleted.",
+                                "Print the list first, then delete the exact paths.")
+            check_simple(args[k:], cwd, whole, depth, blind)
         return
-
     if name in SHELLS and '-c' in args:
         k = args.index('-c')
         if k + 1 < len(args):
@@ -690,12 +711,16 @@ def check_simple(cmd, cwd, whole, depth, blind=False):
             check_simple(rest, cwd, whole, depth, blind)
         return
 
+    folders = [cwd] + [f for f in ALSO_IN['folders'] if f != cwd]
     if name == 'rm':
-        check_rm(args, cwd, whole)
+        for f in folders:
+            check_rm(args, f, whole)
     elif name == 'find':
-        check_find(args, cwd)
+        for f in folders:
+            check_find(args, f)
     elif name == 'git':
-        check_git(args, cwd)
+        for f in folders:
+            check_git(args, f)
     elif name in DB_CLIENTS:
         check_sql(joined, name)
     elif name == 'dropdb':
@@ -735,8 +760,14 @@ def scan(text, cwd, depth=0):
         return
     spend(text)
     if depth == 0:
-        text = expand_dollar_quotes(text)
         blind_check(text, cwd)      # the whole text, here-documents included, quotes ignored
+        # A $'...' string is also read written out. Both spellings are checked, so writing it
+        # out can only add a stop: if the guard is wrong about where such a string is, the
+        # original text has still been read as it stands.
+        expanded = expand_dollar_quotes(text)
+        if expanded != text:
+            blind_check(expanded, cwd)
+            scan(expanded, cwd, depth + 1)
     text, bodies = normalize(text)
     for kinds, body, quoted in bodies:
         # Only a body that is fed to a shell is read as commands.
@@ -770,10 +801,12 @@ def scan(text, cwd, depth=0):
             raise Block(f"the guard could not read this command fully, and it contains `{m}`.",
                         "Fix the quoting, or run the destructive part as its own command.")
         tokens = []
-    cur = cwd
-    for cmd in split_commands(tokens):
+    cur, also = cwd, []
+    for cmd, joiner in split_commands(tokens):
+        ALSO_IN['folders'] = also
         check_simple(cmd, cur, text, depth)
-        cur = follow_cd(cmd, cur)
+        cur, also = after_cd(cmd, joiner, cur, also)
+    ALSO_IN['folders'] = []
     # command substitutions on the command line are commands too
     for inner in substitutions(text):
         scan(inner, cwd, depth + 1)
