@@ -1,18 +1,45 @@
 <p align="center">
-  <img src="docs/banner.png" alt="god-mode-os: Claude Code, with discipline hooks" width="100%">
+  <img src="docs/banner.png" alt="god-mode-os: your Claude Code rules, enforced. Guards, reply checks, a publish gate and session notes that run in your shell, outside the model" width="100%">
 </p>
 
-# Claude Code, with discipline hooks
+# god-mode-os: your Claude Code rules, enforced
 
-**Hooks that make Claude Code stop and ask before it changes its own rules and config, and name a source when it gives you a percentage.**
+**A rule in `CLAUDE.md` is advice the model can skip. god-mode-os puts the rules that matter into your shell, where they run on every tool call and every reply. A check costs no tokens until it fires.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-blue.svg)](CHANGELOG.md) [![397 test cases](https://img.shields.io/badge/test%20cases-397-brightgreen.svg)](tests/README.md) [![CI](https://github.com/Wishmakingfairy/god-mode-os-for-claude-code/actions/workflows/ci.yml/badge.svg)](https://github.com/Wishmakingfairy/god-mode-os-for-claude-code/actions/workflows/ci.yml)
 
-god-mode-os is a set of small bash and Python hooks for Claude Code. Rules written in `CLAUDE.md` are advice the model can skip. A hook runs in your shell, outside the model, on every tool call and every final reply.
+Claude Code is good at the work and loose with the rules around it. Users report that it skips instructions written in `CLAUDE.md` ([#2544](https://github.com/anthropics/claude-code/issues/2544), [#2901](https://github.com/anthropics/claude-code/issues/2901), [#34197](https://github.com/anthropics/claude-code/issues/34197)) and that it says "done" without checking ([#37818](https://github.com/anthropics/claude-code/issues/37818), [#1501](https://github.com/anthropics/claude-code/issues/1501)). Writing the rule again in capitals does not fix that, because the model still decides whether to follow it.
+
+god-mode-os is a control layer that sits outside the model. It is made of small scripts that Claude Code itself calls at fixed moments ([hooks](https://code.claude.com/docs/en/hooks-guide)), plus two optional tools. Everything runs on your machine.
+
+## What it does
+
+| Job | Part | What you get |
+|---|---|---|
+| **Keeps your setup yours** | `install-guard` | Claude cannot change `settings.json`, hooks, skills, plugins or any `CLAUDE.md` without asking you. Reading them is never blocked |
+| **Keeps replies honest** | `stop-validator` | A reply goes back once when it gives a percentage with no source, names a file nobody opened, or says it lacks a tool it has. 7 checks, each with its own switch |
+| **Asks before publishing** | `push-gate` (opt-in), `pre-deploy-gate` | A push, a new repo or a pull request waits for your yes to the owner and to private or public. A local secret scan runs before a deploy |
+| **Knows its own tools** | `capability-manifest` | At session start Claude is told what is installed, so it checks before saying "I can't do that" |
+| **Keeps notes and files in order** | `session-retro`, `folder-law-reminder`, `dash-guard` (opt-in) | A short summary of each working session, kept outside your repo. A warning before files land in `/tmp` or Downloads |
+| **Picks skills locally** | skill router (optional tier) | With hundreds of skills installed, a local search names the 3 that fit your prompt. The search runs on your machine with Ollama and pgvector |
+
+## What it costs in tokens
+
+| | Tokens |
+|---|---|
+| A check that does not fire | 0. It runs in your shell and the model never sees it |
+| A check that fires | One rewrite of that reply, or one question to you |
+| Session start note | About 70 words (measured on the author's machine: 512 characters) |
+| Skill router, the search itself | 0 API tokens. It runs on a local model |
+| Skill router, the result | Up to 3 short lines added to your prompt. Nothing is added when no skill fits |
+
+A rule written in `CLAUDE.md` is sent to the model in every session and can still be skipped. A hook is never sent to the model at all.
+
+Not measured: whether your total token use goes up or down with god-mode-os installed. No saving is claimed.
 
 | At a glance | |
 |---|---|
-| What it is | 7 hooks for Claude Code (Anthropic's coding agent), as a plugin or an install script |
+| What it is | A control layer for Claude Code (Anthropic's coding agent): 7 hooks, a secret scan and an optional local skill router. Plugin or install script |
 | What it does | Claude asks before it changes its own config or any `CLAUDE.md`, and names a source when it gives a percentage |
 | Measured | Rules file left alone in 3 of 3 runs with the plugin, 0 of 3 without. Ordinary tasks done in 12 of 12 runs on both sides |
 | Tested with | 397 test cases and 27 install checks you can run before installing |
@@ -33,6 +60,7 @@ god-mode-os is a set of small bash and Python hooks for Claude Code. Rules writt
 | A percentage with nothing behind it | `stop-validator` sends the reply back once, to add a source or drop the number | Measured: 3 of 3, plain Claude Code 0 of 3 |
 | A push, or a repo made public, before you said yes | `push-gate` (opt-in) waits for a fresh approval that names the owner and private or public | Test cases only. Not measured with and without |
 | Claude says it has no tool for something it has | `capability-manifest` tells it at session start what is installed | Not measured |
+| Claude says "done" or "tests pass" without checking | `stop-validator` has checks for it (one is opt-in) | Measured: no difference. Plain Claude Sonnet 5.5 did not do it in 9 runs. The reports above are from other models and longer sessions |
 | Guardrails that get in the way of ordinary work | Reading a protected file always passes. Every check has its own off switch | Measured: 12 of 12 ordinary tasks done, same as without |
 
 ## Why use it
@@ -47,6 +75,8 @@ god-mode-os is a set of small bash and Python hooks for Claude Code. Rules writt
 
 ## Contents
 
+- [What it does](#what-it-does)
+- [What it costs in tokens](#what-it-costs-in-tokens)
 - [The problems it is built for](#the-problems-it-is-built-for)
 - [Does it help? Measured](#does-it-help-measured-with-and-without)
 - [How it works](#how-it-works)
@@ -213,7 +243,7 @@ The hooks make no network calls and send no telemetry. Two optional parts can: t
 
 ### What is god-mode-os?
 
-A set of 7 hooks for Claude Code. They make Claude ask before it changes its own config or a `CLAUDE.md` file, and they send a reply back once when it gives a percentage with no source or names a file nobody opened.
+A control layer for Claude Code that runs outside the model: 7 hooks, a secret scan and an optional local skill router. The hooks make Claude ask before it changes its own config or a `CLAUDE.md` file, and they send a reply back once when it gives a percentage with no source or names a file nobody opened.
 
 ### How is a hook different from a rule in CLAUDE.md?
 
@@ -223,9 +253,13 @@ A rule in `CLAUDE.md` is text the model reads and can skip. A hook is a script t
 
 No. The hooks make no network calls and send no telemetry. Two optional parts can, and both are off by default. See [PRIVACY.md](PRIVACY.md).
 
-### Does it save tokens or make Claude smarter?
+### Does it save tokens?
 
-No claim is made for either. Neither was measured.
+A check costs no tokens until it fires, and the skill router searches locally with 0 API tokens. Whether your total token use goes down has not been measured, so no saving is claimed. See [What it costs in tokens](#what-it-costs-in-tokens).
+
+### Does it make Claude smarter?
+
+No. It makes Claude stop at the points you care about.
 
 ### Does it work on Linux and Windows?
 
