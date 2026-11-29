@@ -80,12 +80,14 @@ def tokenize(text):
 
 def normalize(text):
     """Read the command the way a shell does, as far as this guard needs it.
-    Returns (one-line text, here-document bodies as a list of (kind, body)).
+    Returns (one-line text, here-document bodies as a list of (kind, body, quoted)).
     - a line break outside quotes ends a command, so it becomes ';'
     - a '#' that starts a word outside quotes begins a comment, which is dropped
     - the body of a here-document is taken out of the line. kind says what to do with it:
-      'data' (text for a file or a message), 'sql:<client>' or 'commands' (everything else,
-      for example a shell, source, ssh). When in doubt it is 'commands'.
+      'data' (text for a file or a message), 'sql:<client>', 'code:<runner>' (a program for
+      python, node and the like) or 'commands' (everything else, for example a shell, source,
+      ssh, sed, awk). When in doubt it is 'commands'. The third value says whether the end word
+      was quoted; in an unquoted body the shell still runs $( ) and backticks.
     """
     out, bodies, pending = [], [], []
     i, n, quote = 0, len(text), ''
@@ -125,7 +127,7 @@ def normalize(text):
             while j < n and text[j] in ' \t':
                 j += 1
             # the end word: everything up to a blank or an operator, quotes and backslashes removed
-            word, q = [], ''
+            word, q, quoted = [], '', False
             while j < n:
                 c = text[j]
                 if q:
@@ -134,16 +136,16 @@ def normalize(text):
                     else:
                         word.append(c)
                 elif c in ('"', "'"):
-                    q = c
+                    q = c; quoted = True
                 elif c == '\\' and j + 1 < n:
-                    j += 1; word.append(text[j])
+                    j += 1; word.append(text[j]); quoted = True
                 elif c in ' \t\n;&|()<>':
                     break
                 else:
                     word.append(c)
                 j += 1
             if word:
-                pending.append((''.join(word), strip_tabs))
+                pending.append((''.join(word), strip_tabs, quoted))
                 out.append(' ')
                 i = j; word_start = True
                 continue
@@ -151,7 +153,7 @@ def normalize(text):
             i += 1
             if pending:
                 kind = heredoc_kind(''.join(out[line_start:]))
-                for word, strip_tabs in pending:
+                for word, strip_tabs, quoted in pending:
                     body, closed = [], False
                     while i < n:
                         j = text.find('\n', i)
@@ -163,7 +165,7 @@ def normalize(text):
                             break
                         body.append(line)
                     # an end word that never comes: do not trust that the rest was only text
-                    bodies.append((kind if closed else 'commands', '\n'.join(body)))
+                    bodies.append((kind if closed else 'commands', '\n'.join(body), quoted))
                 pending = []
             out.append(' ; ')
             line_start = len(out)
@@ -175,13 +177,17 @@ def normalize(text):
 
 
 # Commands that take a here-document as plain text: it goes to a file, a message or a filter.
-DATA_SINKS = {'cat', 'tee', 'git', 'gh', 'jq', 'sed', 'awk', 'grep', 'wc', 'sort', 'head', 'tail',
-              'tr', 'cut', 'diff', 'patch', 'curl', 'mail', 'python', 'python3', 'node', 'ruby',
-              'perl', 'pbcopy', 'base64', 'shasum', 'md5', 'md5sum'}
+DATA_SINKS = {'cat', 'tee', 'git', 'gh', 'jq', 'grep', 'wc', 'sort', 'head', 'tail',
+              'tr', 'cut', 'diff', 'patch', 'curl', 'mail', 'pbcopy', 'base64', 'shasum', 'md5',
+              'md5sum'}
+# Commands that run a here-document as a program in another language. The guard cannot read
+# those languages, so the body gets the rough check plus the usual delete calls.
+CODE_RUNNERS = {'python', 'python3', 'node', 'deno', 'bun', 'ruby', 'perl', 'php', 'osascript'}
+CODE_DESTROY = re.compile(r'\b(shutil\.rmtree|rmtree\(|os\.removedirs|rmSync\(|rmdirSync\(|rm_rf|rm_r\b|remove_tree)')
 
 
 def heredoc_kind(line):
-    """What a here-document on this line is: 'data', 'sql:<client>' or 'commands'."""
+    """What a here-document on this line is: 'data', 'sql:<client>', 'code:<runner>' or 'commands'."""
     kind = 'data'
     for part in re.split(r'[;&|]+', line):
         words = part.split()
@@ -194,6 +200,8 @@ def heredoc_kind(line):
         if name in DB_CLIENTS:
             if kind == 'data':
                 kind = 'sql:' + name
+        elif name in CODE_RUNNERS:
+            kind = 'code:' + name
         elif name not in DATA_SINKS:
             return 'commands'
     return kind
@@ -421,11 +429,21 @@ def scan(text, cwd, depth=0):
     if depth > 4 or not text.strip():
         return
     text, bodies = normalize(text)
-    for kind, body in bodies:
+    for kind, body, quoted in bodies:
         if kind == 'commands':
             scan(body, cwd, depth + 1)
-        elif kind.startswith('sql:'):
+            continue
+        if not quoted:
+            # the shell runs $( ) and backticks inside an unquoted here-document
+            for inner in re.findall(r'\$\(([^()]*)\)', body) + re.findall(r'`([^`]*)`', body):
+                scan(inner, cwd, depth + 1)
+        if kind.startswith('sql:'):
             check_sql(body, kind[4:])
+        elif kind.startswith('code:'):
+            m = ROUGH.search(body) or CODE_DESTROY.search(body)
+            if m:
+                raise Block(f"a {kind[5:]} program in a here-document contains `{m.group(0).strip()[:40]}`.",
+                            "Put the program in a file the user can read, or let the user run it.")
     # command substitutions are commands too
     for inner in re.findall(r'\$\(([^()]*)\)', text) + re.findall(r'`([^`]*)`', text):
         scan(inner, cwd, depth + 1)
