@@ -486,11 +486,26 @@ subprocess.run(["git", "-C", D, "config", "--remove-section", "filter.evil"], ch
 os.remove(D + "/.gitattributes")
 if code != 2 or os.path.exists(marker2):
     failed += 1; print("FAIL  s11  the guard does not run a content filter named in the repository's own settings")
+# the user's own git settings may name a filter (git-lfs does): that is trusted and must not cause a stop
+open(H + "/.gitconfig", "w").write('[filter "lfs"]\n\tclean = cat\n\tsmudge = cat\n')
+code, _ = run(C, "git reset --hard")
+if code != 0:
+    failed += 1; print("FAIL  s12  a filter in the user's own git settings does not stop a reset on a clean tree")
+code, _ = run(D, "git reset --hard")
+if code != 2:
+    failed += 1; print("FAIL  s13  and a reset over uncommitted changes is still stopped")
+os.remove(H + "/.gitconfig")
+# a filter whose name is built to smuggle a git option must not reach git's command line
+subprocess.run(["git", "-C", D, "config", "filter.x.clean=sh -c 'touch " + H + "/smuggled' #.clean", "cat"], check=False)
+code, _ = run(D, "git reset --hard")
+subprocess.run(["git", "-C", D, "config", "--remove-section", "filter.x.clean=sh -c 'touch " + H + "/smuggled' #"], check=False)
+if code != 2 or os.path.exists(H + "/smuggled"):
+    failed += 1; print("FAIL  s14  a filter name built to smuggle an option into git is not used")
 log = H + "/.god-mode-os/events.jsonl"
 if not (os.path.exists(log) and "destroy-guard" in open(log).read()):
     failed += 1; print("FAIL  s06  a block is written to the event log")
 
-total = len(CASES) + len(extra) + 9
-print(f"TOTAL: {total} cases ({blocks} must block, {passes} must pass, 11 switch and message). Failed: {failed}.")
+total = len(CASES) + len(extra) + 12
+print(f"TOTAL: {total} cases ({blocks} must block, {passes} must pass, 14 switch and message). Failed: {failed}.")
 sys.exit(1 if failed else 0)
 PY

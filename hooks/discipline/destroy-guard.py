@@ -672,46 +672,45 @@ def strip_prefix(cmd):
 # The guard runs git inside whatever repository the command names. A repository can carry
 # settings that make git start a program (a file-system monitor, hooks). These options switch
 # that off, so that asking "is the tree dirty?" never runs anything from the repository.
-# Content filters are switched off by name in filters_off().
+# A repository that names a content filter is not asked at all: see names_own_filter().
 SAFE_GIT = ['git', '-c', 'core.fsmonitor=', '-c', 'core.hooksPath=/dev/null', '-c', 'core.untrackedCache=false',
             '--no-optional-locks']
 
 
-_FILTERS_OFF = {}
+GIT_ENV = dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0')
+_OWN_FILTERS = {}
 
 
-def filters_off(folder):
-    """Options that switch off every content filter this repository (or the user's own git
-    settings) names. A filter is a program git starts to compare file content, for example
-    during `git status`. Reading the list of names starts nothing. With the filters off, a
-    file that uses one may look changed when it is not: the guard then stops more, never
-    less."""
-    if folder not in _FILTERS_OFF:
-        names = set()
+def names_own_filter(folder):
+    """True when the repository itself (not the user's own git settings) names a content
+    filter, or when the guard cannot find out. A filter is a program git starts to compare
+    file content, for example during `git status`. The guard must never start a program that
+    a repository chose, and it does not try to switch filters off by name: names come from
+    the repository too. So for such a repository it does not ask git about changes at all,
+    and treats the tree as one that may hold uncommitted work.
+    Reading the settings starts nothing. A filter in the user's own settings (git-lfs puts
+    one there) is the user's choice and is left alone."""
+    if folder not in _OWN_FILTERS:
+        own = True
         try:
-            r = subprocess.run(SAFE_GIT + ['-C', folder, 'config', '--get-regexp', r'^filter\.'],
-                               capture_output=True, text=True, timeout=3,
-                               env=dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0'))
-            for line in r.stdout.splitlines():
-                m = re.match(r'^filter\.(.+)\.(clean|smudge|process|required)\b', line)
-                if m:
-                    names.add(m.group(1))
+            r = subprocess.run(SAFE_GIT + ['-C', folder, 'config', '--show-scope', '--includes',
+                                           '--get-regexp', r'^filter\.'],
+                               capture_output=True, text=True, timeout=3, env=GIT_ENV)
+            # exit 1 with no output: no filter anywhere. exit 0: one line per setting, scope first
+            if r.returncode in (0, 1) and not r.stderr.strip():
+                scopes = {line.split(None, 1)[0] for line in r.stdout.splitlines() if line.strip()}
+                own = bool(scopes - {'global', 'system'})
         except (subprocess.SubprocessError, OSError):
-            pass
-        opts = []
-        for n in sorted(names):
-            opts += ['-c', f'filter.{n}.clean=', '-c', f'filter.{n}.smudge=', '-c', f'filter.{n}.process=',
-                     '-c', f'filter.{n}.required=false']
-        _FILTERS_OFF[folder] = opts
-    return _FILTERS_OFF[folder]
+            own = True
+        _OWN_FILTERS[folder] = own
+    return _OWN_FILTERS[folder]
 
 
 def git_out(folder, *args):
     """Run git in folder. Returns (state, output): state is 'ok', 'norepo' or 'unknown'."""
     try:
-        r = subprocess.run(SAFE_GIT + filters_off(folder) + ['-C', folder] + list(args), capture_output=True,
-                           text=True, timeout=3,
-                           env=dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0'))
+        r = subprocess.run(SAFE_GIT + ['-C', folder] + list(args), capture_output=True, text=True,
+                           timeout=3, env=GIT_ENV)
     except (subprocess.SubprocessError, OSError):
         return 'unknown', ''        # the guard's own time limit is not caught here on purpose
     if r.returncode == 0:
@@ -725,7 +724,13 @@ def git_dirty(folder, paths=None, tracked_only=False):
     """True when the work tree (or these paths in it) holds changes that would be lost.
     No repository: False, there is nothing git could lose. When git cannot answer (it fails,
     or takes too long), True: the guard cannot tell, so it does not open the gate."""
-    args = ['status', '--porcelain']
+    state, _ = git_out(folder, 'rev-parse', '--git-dir')       # reads no file content
+    if state == 'norepo':
+        return False
+    if state == 'unknown' or names_own_filter(folder):
+        return True
+    # submodules are left out: looking into one would run git with that repository's settings
+    args = ['status', '--porcelain', '--ignore-submodules=all']
     if paths:
         args += ['--'] + list(paths)
     state, out = git_out(folder, *args)
