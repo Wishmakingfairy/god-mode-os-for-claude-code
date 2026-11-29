@@ -174,6 +174,51 @@ def normalize(text):
     return ''.join(out), bodies
 
 
+def substitutions(text, single_quotes_literal):
+    """The commands inside $( ) and backticks, read with nesting and quotes in mind.
+    Only the outermost ones are returned; scan() finds the inner ones when it reads them.
+    single_quotes_literal: on a command line, text in single quotes is not expanded. Inside a
+    here-document it is."""
+    found, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '\\' and i + 1 < n:
+            i += 2
+            continue
+        if c == "'" and single_quotes_literal:
+            j = text.find("'", i + 1)
+            i = n if j == -1 else j + 1
+            continue
+        if text.startswith('$(', i) and not text.startswith('$((', i):
+            depth, j, q = 1, i + 2, ''
+            while j < n and depth:
+                d = text[j]
+                if q:
+                    if d == '\\' and q == '"':
+                        j += 1
+                    elif d == q:
+                        q = ''
+                elif d in ('"', "'"):
+                    q = d
+                elif d == '\\':
+                    j += 1
+                elif d == '(':
+                    depth += 1
+                elif d == ')':
+                    depth -= 1
+                j += 1
+            found.append(text[i + 2:j - 1] if depth == 0 else text[i + 2:])
+            i = j
+            continue
+        if c == '`':
+            j = text.find('`', i + 1)
+            found.append(text[i + 1:] if j == -1 else text[i + 1:j])
+            i = n if j == -1 else j + 1
+            continue
+        i += 1
+    return found
+
+
 # Commands that take a here-document as plain text: it goes to a file, a message or a filter.
 DATA_SINKS = {'cat', 'tee', 'git', 'gh', 'jq', 'grep', 'wc', 'sort', 'head', 'tail',
               'tr', 'cut', 'diff', 'patch', 'curl', 'mail', 'pbcopy', 'base64', 'shasum', 'md5',
@@ -184,13 +229,15 @@ CODE_RUNNERS = {'python', 'python3', 'node', 'deno', 'bun', 'ruby', 'perl', 'php
 CODE_DESTROY = re.compile(
     r'\brmtree\b|\bremovedirs\b|\brmSync\b|\brmdirSync\b|\bfs(\.promises)?\.rm\b|\bDeno\.remove\b'
     r'|\brecursive\s*:\s*true\b|\brm_rf\b|\brm_r\b|\bremove_tree\b'
-    r'|[\'"]rm[\'"]\s*,\s*[\'"]-\S*[rR]', re.I)
+    r'|[\'"](?:[^\'"\s]*/)?rm[\'"]\s*,\s*(?:[\'"][^\'"]*[\'"]\s*,\s*)*[\'"]-[A-Za-z]*[rR]', re.I)
 
 
 def heredoc_kind(line):
     """What a here-document on this line is fed to. A set of labels: 'sql:<client>',
-    'code:<runner>', or 'commands' when any command on the line is not a known text sink.
-    An empty set means plain text. Every label gets its own check."""
+    'code:<runner>', or 'commands' when a command on the line is not a known text sink.
+    An empty set means plain text. Every label gets its own check.
+    A runner or a database client counts wherever it stands in a command, so that
+    `uv run python` or `timeout 5 psql` are seen for what they are."""
     kinds = set()
     for part in re.split(r'[;&|]+', line):
         words = part.split()
@@ -199,12 +246,13 @@ def heredoc_kind(line):
             words = words[1:]
         if not words:
             continue
-        name = os.path.basename(words[0].strip('({'))
-        if name in DB_CLIENTS:
-            kinds.add('sql:' + name)
-        elif name in CODE_RUNNERS:
-            kinds.add('code:' + name)
-        elif name not in DATA_SINKS:
+        names = [os.path.basename(w.strip('({')) for w in words]
+        for name in names:
+            if name in DB_CLIENTS:
+                kinds.add('sql:' + name)
+            elif name in CODE_RUNNERS:
+                kinds.add('code:' + name)
+        if names[0] not in DATA_SINKS and names[0] not in DB_CLIENTS and names[0] not in CODE_RUNNERS:
             kinds.add('commands')
     return kinds
 
@@ -432,20 +480,28 @@ def scan(text, cwd, depth=0):
         return
     text, bodies = normalize(text)
     for kinds, body, quoted in bodies:
-        # In an unquoted here-document the shell still runs $( ) and backticks. Finding those
-        # with a pattern misses nested ones, so such a body is read as commands as a whole.
-        if 'commands' in kinds or (not quoted and ('$(' in body or '`' in body)):
+        # Only a body that is fed to a shell is read as commands.
+        if 'commands' in kinds:
             scan(body, cwd, depth + 1)
+        # In an unquoted here-document the shell still runs $( ) and backticks, whatever the
+        # body is fed to. They are taken from the raw body: a '#' or a '<<' in there means
+        # nothing to the shell, so the command-line rules must not be applied to it.
+        if not quoted:
+            for inner in substitutions(body, single_quotes_literal=False):
+                scan(inner, cwd, depth + 1)
         for kind in kinds:
             if kind.startswith('sql:'):
                 check_sql(body, kind[4:])
-            elif kind.startswith('code:'):
-                m = ROUGH.search(body) or CODE_DESTROY.search(body)
+            elif kind.startswith('code:') or kind == 'commands':
+                # 'commands' gets the program check too: a launcher the guard does not know
+                # may be running an interpreter.
+                m = CODE_DESTROY.search(body) or (kind != 'commands' and ROUGH.search(body))
                 if m:
-                    raise Block(f"a {kind[5:]} program in a here-document contains `{m.group(0).strip()[:40]}`.",
+                    what = kind[5:] if kind.startswith('code:') else 'a'
+                    raise Block(f"a program in a here-document ({what}) contains `{m.group(0).strip()[:40]}`.",
                                 "Put the program in a file the user can read, or let the user run it.")
-    # command substitutions are commands too
-    for inner in re.findall(r'\$\(([^()]*)\)', text) + re.findall(r'`([^`]*)`', text):
+    # command substitutions on the command line are commands too
+    for inner in substitutions(text, single_quotes_literal=True):
         scan(inner, cwd, depth + 1)
     try:
         tokens = tokenize(text)
