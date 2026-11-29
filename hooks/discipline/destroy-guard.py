@@ -112,13 +112,27 @@ def normalize(text):
     line_start = 0          # index in out where the current line began
     word_start = True       # True when the next character begins a new word
     arith = 0               # depth of (( ... )), where << is a bit shift
+    parens = 0              # open brackets in the current unquoted stretch
+    outer = []              # bracket counts of the double-quoted strings we are inside of
     while i < n:
         ch = text[i]
-        if quote:
+        if quote == "'":
             out.append(ch)
-            if ch == '\\' and quote == '"' and i + 1 < n:
-                out.append(text[i + 1]); i += 2; continue
-            if ch == quote:
+            if ch == "'":
+                quote = ''
+            i += 1; continue
+        if quote == '"':
+            if ch == '\\' and i + 1 < n:
+                out.append(ch); out.append(text[i + 1]); i += 2; continue
+            if text.startswith('$(', i) and not text.startswith('$((', i):
+                # a substitution inside double quotes is a command line of its own: its
+                # comments, line breaks and here-documents count
+                out.append('$('); i += 2
+                outer.append(parens); parens = 0
+                quote = ''; word_start = True
+                continue
+            out.append(ch)
+            if ch == '"':
                 quote = ''
             i += 1; continue
         if ch == '\\' and i + 1 < n:
@@ -134,9 +148,19 @@ def normalize(text):
                 i += 1
             continue
         if text.startswith('((', i):
-            arith += 1; out.append('(('); i += 2; word_start = True; continue
+            arith += 1; parens += 2; out.append('(('); i += 2; word_start = True; continue
         if arith and text.startswith('))', i):
-            arith -= 1; out.append('))'); i += 2; word_start = True; continue
+            arith -= 1; parens = max(0, parens - 2); out.append('))'); i += 2; word_start = True; continue
+        if ch == '(':
+            parens += 1
+        elif ch == ')':
+            if parens == 0 and outer:
+                # the substitution ends: back inside the double-quoted string around it
+                parens = outer.pop()
+                quote = '"'
+                out.append(')'); i += 1
+                continue
+            parens = max(0, parens - 1)
         if not arith and text.startswith('<<', i) and not text.startswith('<<<', i):
             j = i + 2
             strip_tabs = j < n and text[j] == '-'
@@ -261,9 +285,9 @@ def substitutions(text):
 
 def unclear_quoting(text):
     """True when the text holds quoting the guard cannot read reliably: a $'...' or $"..."
-    string, or a quote inside ${ }, $( ) or backticks (the inside starts a quoting context of
-    its own). One pass over the text, no backtracking."""
-    inside = 0          # how many ${ or $( are open
+    string, a quote inside ${ }, $( ) or backticks (the inside starts a quoting context of
+    its own), or brackets inside those that do not pair up. One pass, no backtracking."""
+    stack = []          # the closers still expected, innermost last
     tick = False        # inside backticks
     i, n = 0, len(text)
     while i < n:
@@ -271,19 +295,21 @@ def unclear_quoting(text):
         if c == '\\':
             i += 2
             continue
-        if c == '$' and i + 1 < n:
-            d = text[i + 1]
-            if d in '\'"':
-                return True
-            if d in '{(':
-                inside += 1
-                i += 2
-                continue
-        elif c in '})' and inside:
-            inside -= 1
+        if c == '$' and i + 1 < n and text[i + 1] in '\'"':
+            return True
+        if c == '$' and i + 1 < n and text[i + 1] in '{(':
+            stack.append('}' if text[i + 1] == '{' else ')')
+            i += 2
+            continue
+        if stack and c in '({':
+            stack.append(')' if c == '(' else '}')
+        elif stack and c in ')}':
+            if stack[-1] != c:
+                return True         # a closer that does not match: the reading cannot be trusted
+            stack.pop()
         elif c == '`':
             tick = not tick
-        elif c in '\'"' and (inside or tick):
+        elif c in '\'"' and (stack or tick):
             return True
         i += 1
     return False
@@ -340,21 +366,75 @@ def heredoc_kind(line):
     return kinds
 
 
-# The fallback for a command the guard cannot check in full (unbalanced quotes, out of budget,
-# an error of its own). It names every kind of command the real rules stop, so that falling
-# back never means knowing less. Every gap is bounded, so it runs in linear time.
-_GAP = r'[^\n;|&]{0,200}'
-ROUGH = re.compile(
-    r'\brm\s+(?:-\S{1,40}\s+){0,8}-\S{0,40}[rR]'
-    r'|\bfind\b' + _GAP + r'(?:-delete\b|-exec\s+\S{0,40}\brm\b)'
-    r'|\bgit\b' + _GAP + r'\b(?:reset\s+--hard|clean\s+-\S{0,10}f|stash\s+(?:drop|clear)|checkout\s+(?:-f\b|--force\b|(?:--\s+)?\.)|restore\s+\.)'
-    r'|\bgit\b' + _GAP + r'\bpush\b' + _GAP + r'(?:\s--force(?:\s|$)|\s-\S{0,10}f\S{0,10}(?:\s|$)|\s\+\S)'
-    r'|\bdrop\s+(?:database|schema|table)\b|\btruncate\s+(?:table\s+)?\w|\bdelete\s+from\b|\bdropdb\b'
-    r'|\bsupabase\s+db\s+reset\b|\bprisma\s+migrate\s+reset\b|\bdb:(?:drop|reset|purge)'
-    r'|\b(?:terraform|tofu)\s+(?:destroy|apply\s' + _GAP + r'-destroy)'
-    r'|\bdocker\s+(?:volume\s+(?:prune|rm)|system\s+prune)\b|\bkubectl\s+delete\s+(?:namespaces?|ns)\b'
-    r'|\baws\s+s3\s+(?:rb|rm)\b|\bmkfs|\bdd\b' + _GAP + r'\bof=/dev/|\bdiskutil\s+(?:erase|partition|zero|secureerase)',
-    re.I)
+# The fallback for a command the guard cannot check in full (unbalanced quotes, out of budget
+# or time, unclear quoting, an error of its own). It reads the text as plain words: quotes and
+# backslashes are dropped, the text is cut at every control character, and each piece is looked
+# through once for the words of a destructive command, wherever in the piece they stand. No
+# pattern with a limit that a long command could slip past, and one pass over the text.
+_SPLIT = str.maketrans({c: '\n' for c in ';&|(){}`'})
+_DROP = str.maketrans('', '', '"\'\\')
+_SQL_WORDS = ('drop database', 'drop schema', 'drop table', 'truncate ', 'delete from')
+
+
+def rough(text):
+    """A short description of the first destructive thing found in the text, or None."""
+    for piece in text.translate(_DROP).translate(_SPLIT).split('\n'):
+        words = [w.strip(',[]') for w in piece.split()]
+        if not words:
+            continue
+        names = [w.rsplit('/', 1)[-1] for w in words]
+        have = set(names)
+        low = ' '.join(piece.lower().split())
+        for phrase in _SQL_WORDS:
+            if phrase in low:
+                return phrase.strip()
+        if 'rm' in have:
+            k = names.index('rm')
+            for w in words[k + 1:]:
+                if w == '--recursive' or (w.startswith('-') and not w.startswith('--') and ('r' in w or 'R' in w)):
+                    return 'rm ' + w
+        if 'find' in have and ('-delete' in have or ('-exec' in have and 'rm' in have)):
+            return 'find with a delete'
+        if 'git' in have:
+            if 'reset' in have and '--hard' in have:
+                return 'git reset --hard'
+            if 'clean' in have and any(w == '--force' or (w.startswith('-') and not w.startswith('--') and 'f' in w)
+                                       for w in words):
+                return 'git clean -f'
+            if 'stash' in have and ('drop' in have or 'clear' in have):
+                return 'git stash drop'
+            if 'checkout' in have and ('-f' in have or '--force' in have or '.' in have):
+                return 'git checkout over changes'
+            if 'restore' in have and '.' in have:
+                return 'git restore .'
+            if 'push' in have and any(w == '--force' or w.startswith('+')
+                                      or (w.startswith('-') and not w.startswith('--') and 'f' in w)
+                                      for w in words):
+                return 'git push --force'
+        if 'dropdb' in have:
+            return 'dropdb'
+        if any(n.startswith('mkfs') for n in names):
+            return 'mkfs'
+        if ('terraform' in have or 'tofu' in have) and ('destroy' in have or '-destroy' in have):
+            return 'terraform destroy'
+        if 'docker' in have and (('volume' in have and ('prune' in have or 'rm' in have))
+                                 or ('system' in have and 'prune' in have)):
+            return 'docker volume or system prune'
+        if 'kubectl' in have and 'delete' in have and have & {'ns', 'namespace', 'namespaces'}:
+            return 'kubectl delete namespace'
+        if 'aws' in have and 's3' in have and ('rb' in have or 'rm' in have):
+            return 'aws s3 rb/rm'
+        if 'supabase' in have and 'db' in have and 'reset' in have:
+            return 'supabase db reset'
+        if 'prisma' in have and 'migrate' in have and 'reset' in have:
+            return 'prisma migrate reset'
+        if any(w.startswith(('db:drop', 'db:reset', 'db:purge')) for w in words):
+            return 'a database drop task'
+        if 'diskutil' in have and any(w.lower().startswith(('erase', 'partition', 'zero', 'secureerase')) for w in words):
+            return 'diskutil erase'
+        if 'dd' in have and any(w.startswith('of=/dev/') for w in words):
+            return 'dd onto a device'
+    return None
 
 
 def strip_prefix(cmd):
@@ -578,15 +658,20 @@ def scan(text, cwd, depth=0):
     if depth > 4 or not text.strip():
         return
     spend(text)
-    if unclear_quoting(text):
-        # at every depth: the quote-blind reading with the full rules, and the fallback
-        # pattern behind it, because the blind reading goes by the first word of each piece
-        blind_check(text, cwd)
-        m = ROUGH.search(text)
-        if m and depth == 0:
-            raise Block(f"this command uses quoting the guard cannot read reliably, and it contains `{m.group(0).strip()[:40]}`.",
-                        "Run the destructive part as its own plain command, or let the user run it.")
+    raw = text
     text, bodies = normalize(text)
+    # The quoting is judged on the command line without its here-documents: the quoted end
+    # word of a here-document (<<'EOF') is ordinary, and the usual way to pass a commit
+    # message is "$(cat <<'EOF' ... EOF)". The bodies have their own rules below.
+    if unclear_quoting(text):
+        # at every depth: the quote-blind reading of everything, bodies included, with the
+        # full rules; and the word-by-word fallback on the command line behind it, because
+        # the blind reading goes by the first word of each piece
+        blind_check(raw, cwd)
+        m = rough(text)
+        if m and depth == 0:
+            raise Block(f"this command uses quoting the guard cannot read reliably, and it contains `{m}`.",
+                        "Run the destructive part as its own plain command, or let the user run it.")
     for kinds, body, quoted in bodies:
         # Only a body that is fed to a shell is read as commands.
         if 'commands' in kinds:
@@ -603,19 +688,20 @@ def scan(text, cwd, depth=0):
             elif kind.startswith('code:') or kind == 'commands':
                 # 'commands' gets the program check too: a launcher the guard does not know
                 # may be running an interpreter.
-                m = CODE_DESTROY.search(body) or (kind != 'commands' and ROUGH.search(body))
+                m = CODE_DESTROY.search(body)
+                m = m.group(0).strip()[:40] if m else (rough(body) if kind != 'commands' else None)
                 if m:
                     what = kind[5:] if kind.startswith('code:') else 'a'
-                    raise Block(f"a program in a here-document ({what}) contains `{m.group(0).strip()[:40]}`.",
+                    raise Block(f"a program in a here-document ({what}) contains `{m}`.",
                                 "Put the program in a file the user can read, or let the user run it.")
     try:
         tokens = tokenize(text)
     except ValueError:
         # Unbalanced quotes: the guard cannot split this into commands. Do not wave it through
         # when it holds one of the destructive words.
-        m = ROUGH.search(text)
+        m = rough(text)
         if m:
-            raise Block(f"the guard could not read this command fully, and it contains `{m.group(0).strip()[:40]}`.",
+            raise Block(f"the guard could not read this command fully, and it contains `{m}`.",
                         "Fix the quoting, or run the destructive part as its own command.")
         tokens = []
     for cmd in split_commands(tokens):
@@ -671,11 +757,14 @@ def main():
             # Out of budget or out of time, or an error inside the guard. Do not let the
             # command through unseen when it holds a destructive word.
             deadline(0)
-            m = ROUGH.search(command) or CODE_DESTROY.search(command)
+            m = rough(command)
+            if not m:
+                c = CODE_DESTROY.search(command)
+                m = c.group(0).strip()[:40] if c else None
             if m:
                 why = ('is too long or too nested for the guard to check in full'
                        if isinstance(e, TooComplex) else 'could not be checked')
-                raise Block(f"this command {why}, and it contains `{m.group(0).strip()[:40]}`.",
+                raise Block(f"this command {why}, and it contains `{m}`.",
                             "Run the destructive part as its own plain command, or let the user run it.")
     except Block as b:
         log(b.what)
