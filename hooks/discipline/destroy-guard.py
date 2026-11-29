@@ -16,7 +16,8 @@
 #
 # Off switch: GMOS_DESTROY_GUARD=0. Honors the kill switch and GMOS_ADMIN_OVERRIDE=1.
 # It reads words, not intent. A command hidden in a script file, an alias or a variable gets
-# past it. On any internal error it lets the command through (fail open).
+# past it. A command it cannot split (unbalanced quotes) is stopped only when it holds one of the
+# destructive words; on any other internal error the command goes through (fail open).
 # Exit 0 = allow. Exit 2 + stderr = block.
 import json, os, re, shlex, subprocess, sys, time
 
@@ -58,7 +59,8 @@ def split_commands(tokens):
     """Split a token list on shell control operators into simple commands."""
     out, cur = [], []
     for t in tokens:
-        if t in (';', '&&', '||', '|', '&', '|&', '(', ')', '{', '}', '\n'):
+        # shlex hands back a run of control characters as one token, for example ');'
+        if t in ('{', '}') or (t and all(c in ';&|()' for c in t)):
             if cur:
                 out.append(cur)
             cur = []
@@ -74,6 +76,75 @@ def tokenize(text):
     lex.whitespace_split = True
     lex.commenters = ''
     return list(lex)
+
+
+def normalize(text):
+    """Read the command the way a shell does, as far as this guard needs it.
+    Returns (one-line text, bodies of here-documents that are fed to a shell).
+    - a line break outside quotes ends a command, so it becomes ';'
+    - a '#' that starts a word outside quotes begins a comment, which is dropped
+    - the body of a here-document is data, so it is taken out; when the command it feeds is a
+      shell, the body is returned to be scanned as commands
+    """
+    out, shell_bodies, pending = [], [], []
+    i, n, quote = 0, len(text), ''
+    line_start = 0          # index in out where the current line began
+    while i < n:
+        ch = text[i]
+        if quote:
+            out.append(ch)
+            if ch == '\\' and quote == '"' and i + 1 < n:
+                out.append(text[i + 1]); i += 2; continue
+            if ch == quote:
+                quote = ''
+            i += 1; continue
+        if ch == '\\' and i + 1 < n:
+            if text[i + 1] == '\n':
+                i += 2; continue        # line continuation
+            out.append(ch); out.append(text[i + 1]); i += 2; continue
+        if ch in ('"', "'"):
+            quote = ch; out.append(ch); i += 1; continue
+        if ch == '#' and (i == 0 or text[i - 1] in ' \t\n;&|('):
+            while i < n and text[i] != '\n':
+                i += 1
+            continue
+        if text.startswith('<<', i) and not text.startswith('<<<', i):
+            m = re.match(r'<<(-?)[ \t]*(["\']?)([A-Za-z_][A-Za-z0-9_]*)\2', text[i:])
+            if m:
+                so_far = ''.join(out[line_start:])
+                last = re.split(r'[;&|]', so_far)[-1].split()
+                while last and (re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', last[0]) or os.path.basename(last[0]) in WRAPPERS):
+                    last = last[1:]
+                feeds_shell = bool(last) and os.path.basename(last[0]) in SHELLS
+                pending.append((m.group(3), bool(m.group(1)), feeds_shell))
+                i += m.end(); continue
+        if ch == '\n':
+            i += 1
+            for word, strip_tabs, feeds_shell in pending:
+                body = []
+                while i < n:
+                    j = text.find('\n', i)
+                    j = n if j == -1 else j
+                    line = text[i:j]
+                    i = min(j + 1, n)
+                    if (line.lstrip('\t') if strip_tabs else line) == word:
+                        break
+                    body.append(line)
+                if feeds_shell:
+                    shell_bodies.append('\n'.join(body))
+            pending = []
+            out.append(' ; ')
+            line_start = len(out)
+            continue
+        out.append(ch); i += 1
+    return ''.join(out), shell_bodies
+
+
+# Used only when a command cannot be read: a rough check that errs on the side of stopping.
+ROUGH = re.compile(
+    r'\brm\s+(-\S+\s+)*-\S*[rR]|\bgit\b.*\b(reset\s+--hard|clean\s+-\S*f|stash\s+(drop|clear))'
+    r'|\bgit\b.*\bpush\b.*(\s--force(\s|$)|\s-f(\s|$))|\bdrop\s+(database|schema|table)\b|\btruncate\s+table\b'
+    r'|\bdropdb\b|\b(terraform|tofu)\s+(destroy|apply\s.*-destroy)|\bmkfs|\bdd\b.*\bof=/dev/', re.I)
 
 
 def strip_prefix(cmd):
@@ -116,7 +187,11 @@ def check_rm(args, cwd, whole):
         if re.search(r'\$\{?HOME\}?', t):
             t = re.sub(r'\$\{?HOME\}?', HOME, t)
         if '$' in t or '`' in t:
-            if 'mktemp' in whole:
+            names = re.findall(r'\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?', t)
+            from_mktemp = bool(names) and '`' not in t and re.match(r'^\$\{?[A-Za-z_]', t) and all(
+                re.search(r'(^|[\s;&|(])' + re.escape(v) + r'=["\']?(\$\(\s*mktemp\b|`\s*mktemp\b)', whole)
+                for v in names)
+            if from_mktemp:
                 continue
             raise Block(f"rm -r on '{raw}': the target holds a variable the guard cannot resolve. "
                         "If it is empty, this deletes from the root.",
@@ -286,10 +361,23 @@ def check_simple(cmd, cwd, whole, depth):
 def scan(text, cwd, depth=0):
     if depth > 4 or not text.strip():
         return
+    text, shell_bodies = normalize(text)
+    for body in shell_bodies:
+        scan(body, cwd, depth + 1)
     # command substitutions are commands too
     for inner in re.findall(r'\$\(([^()]*)\)', text) + re.findall(r'`([^`]*)`', text):
         scan(inner, cwd, depth + 1)
-    for cmd in split_commands(tokenize(text)):
+    try:
+        tokens = tokenize(text)
+    except ValueError:
+        # Unbalanced quotes: the guard cannot split this into commands. Do not wave it through
+        # when it holds one of the destructive words.
+        m = ROUGH.search(text)
+        if m:
+            raise Block(f"the guard could not read this command fully, and it contains `{m.group(0).strip()[:40]}`.",
+                        "Fix the quoting, or run the destructive part as its own command.")
+        return
+    for cmd in split_commands(tokens):
         check_simple(cmd, cwd, text, depth)
 
 
