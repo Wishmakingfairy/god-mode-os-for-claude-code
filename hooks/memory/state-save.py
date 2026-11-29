@@ -45,7 +45,9 @@ def project_folder(cwd):
     symlinked path and a sub-folder of the project lead to the same state."""
     path = os.path.realpath(cwd)
     try:
-        r = subprocess.run(['git', '-C', path, 'rev-parse', '--show-toplevel'],
+        # these options keep a repository's own settings from starting a program
+        r = subprocess.run(['git', '-c', 'core.fsmonitor=', '-c', 'core.hooksPath=/dev/null',
+                            '--no-optional-locks', '-C', path, 'rev-parse', '--show-toplevel'],
                            capture_output=True, text=True, timeout=2)
         if r.returncode == 0 and r.stdout.strip():
             path = os.path.realpath(r.stdout.strip())

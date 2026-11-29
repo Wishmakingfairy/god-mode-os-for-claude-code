@@ -4,7 +4,7 @@
 
 ### Added
 
-- `destroy-guard` hook, off by default (switch: `touch ~/.god-mode-os/destroy-guard-on`). Stops a destructive shell command when there is something to lose: a recursive delete of the home folder, the project, another repository, a path outside the project or a source folder with uncommitted changes; a hard reset, a folder-wide checkout or restore, a forced switch over uncommitted work; `git clean -f`, `git stash drop`, a forced push; dropped databases and tables, framework resets; `terraform`, `pulumi` and `cdk destroy`, `docker compose down -v` and similar. Build folders, caches, temp folders and single-file restores pass. Reviewed by an independent agent with 419 commands of its own; its findings are in the test suite. 328 test cases.
+- `destroy-guard` hook, off by default (switch: `touch ~/.god-mode-os/destroy-guard-on`). Stops a destructive shell command when there is something to lose: a recursive delete of the home folder, the project, another repository, a path outside the project or a source folder with uncommitted changes; a hard reset, a folder-wide checkout or restore, a forced switch over uncommitted work; `git clean -f`, `git stash drop`, a forced push; dropped databases and tables, framework resets; `terraform`, `pulumi` and `cdk destroy`, `docker compose down -v` and similar. Build folders, caches, temp folders and single-file restores pass. Reviewed by an independent agent with 419 commands of its own; its findings are in the test suite. 343 test cases.
 - Session state: `state-save` keeps the first request, the latest requests, the open to-dos, the edited files and the end of the last reply before compaction and at session end. Only typed requests are kept, and strings that look like secrets are replaced. `state-restore` gives the requests, to-dos and file list back at the next session start in the same project; after a compaction or resume only to the same session; `/clear` deletes the state. No model call, local files only. Off switch: `GMOS_STATE=0`. 51 test cases.
 
 - Installable as a Claude Code plugin (`.claude-plugin/`, `hooks/hooks.json`), next to `install.sh`.
@@ -13,7 +13,7 @@
 - `push-gate` hook, off by default. When switched on, a publish command (`git push`, `gh repo create`, `gh pr create` and similar) needs a fresh, single-use approval that names the owner and the visibility.
 - `dash-guard` hook, off by default. Stops long dashes being written into files.
 - `install.sh` and `uninstall.sh` now set up and remove `push-gate` and `dash-guard` too, so the script and the plugin install give the same hooks.
-- Test suites in `tests/`: 299 guard cases, 38 stop-validator cases, 61 cases for the small hooks. They are not in CI yet.
+- Test suites in `tests/`: 302 guard cases, 38 stop-validator cases, 61 cases for the small hooks. They are not in CI yet.
 - `evals/`: 9 with/without cases for `claude plugin eval`.
 
 ### Changed

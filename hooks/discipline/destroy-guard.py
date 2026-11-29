@@ -153,6 +153,7 @@ class Folders:
         self.made = set()       # folders created on this command line (mkdir -p x && cd x)
         self.vars = {}          # shell variables this command line sets (see note_variables)
         self.before = None      # the command just before, and how it is joined to the next
+        self.pending = None     # NAME=$( was seen; waiting for the command inside
 
     def feeder(self):
         """The command whose output is piped into the one about to run, or None."""
@@ -174,7 +175,21 @@ class Folders:
         core = ''.join(c for c in joiner if c not in '(){} \t')
         if cmd:
             moved = []
-            note_variables(cmd, self.vars)
+            core_after = ''.join(c for c in joiner if c not in '(){} \t')
+            sure = (not self.chained and self.last not in ('|', '|&', '||') and not self.saved
+                    and core_after not in ('|', '|&', '&'))
+            m = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)=\$$', cmd[0]) if len(cmd) == 1 else None
+            if m and joiner.strip().startswith('('):
+                self.pending = (m.group(1), sure)           # NAME=$(  ... the next command decides
+                self.vars[m.group(1)] = None
+            elif self.pending and os.path.basename(cmd[0]) == 'mktemp' and joiner.strip().startswith(')') \
+                    and all(re.match(r'^[-\w./=]+$', w) for w in cmd[1:]):
+                name, was_sure = self.pending
+                self.vars[name] = [TEMP_MARK] if was_sure else None
+                self.pending = None
+            else:
+                self.pending = None
+                note_variables(cmd, self.vars, sure)
             self.before = cmd
             c = strip_prefix(cmd)
             if c and os.path.basename(c[0]) == 'mkdir':
@@ -640,10 +655,18 @@ def strip_prefix(cmd):
     return cmd[i:]
 
 
+# The guard runs git inside whatever repository the command names. A repository can carry
+# settings that make git start a program (a file-system monitor, hooks). These options switch
+# that off, so that asking "is the tree dirty?" never runs anything from the repository.
+SAFE_GIT = ['git', '-c', 'core.fsmonitor=', '-c', 'core.hooksPath=/dev/null', '-c', 'core.untrackedCache=false',
+            '--no-optional-locks']
+
+
 def git_out(folder, *args):
     """Run git in folder. Returns (state, output): state is 'ok', 'norepo' or 'unknown'."""
     try:
-        r = subprocess.run(['git', '-C', folder] + list(args), capture_output=True, text=True, timeout=3)
+        r = subprocess.run(SAFE_GIT + ['-C', folder] + list(args), capture_output=True, text=True,
+                           timeout=3, env=dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0'))
     except (subprocess.SubprocessError, OSError):
         return 'unknown', ''        # the guard's own time limit is not caught here on purpose
     if r.returncode == 0:
@@ -702,18 +725,17 @@ def follow_cd(cmd, cur, made=()):
         return real('/tmp/gmos-mktemp')         # cd "$(mktemp -d)": a fresh temp folder
     m = re.match(r'^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$', t)
     if m:
-        if from_mktemp(m.group(1), ROOT.get('whole') or ''):
-            return real('/tmp/gmos-mktemp')     # cd "$T" where T=$(mktemp -d)
         values = variable_values(m.group(1), ROOT.get('whole') or '', cur)
         if values and len(values) == 1:
-            t = values[0]
+            t = values[0]                       # also cd "$T" where T came from mktemp
     if t == '-' or '$' in t or '`' in t or '*' in t or re.match(r'^[+-]\d+$', t):
+        return None
+    t = tilde(t)
+    if t is None:
         return None
     bare = not t.startswith(('/', './', '../', '~')) and t not in ('.', '..')
     if bare and (os.environ.get('CDPATH') or ROOT.get('cdpath')):
         return None         # with CDPATH set, a bare name may lead somewhere else
-    if t == '~' or t.startswith('~/'):
-        t = HOME + t[1:]
     if os.path.isabs(t):
         return real(t)
     if cur is None:
@@ -760,31 +782,53 @@ def variable_values(name, whole, cwd):
     return None
 
 
-def note_variables(cmd, table):
-    """Keep track of what a command does to shell variables. table: name -> list of literal
-    values, or None for 'the guard cannot tell'."""
+TEMP_MARK = '/tmp/gmos-mktemp'      # stands for "a fresh folder made by mktemp"
+
+
+def note_variables(cmd, table, sure=True):
+    """Keep track of what a command does to shell variables.
+    table: name -> list of literal values, or None for 'the guard cannot tell'.
+    sure: the command runs for certain and in the shell itself (it is not behind && or ||, not
+    in a pipe, not inside brackets). An assignment that is not sure makes the value unknown."""
     if not cmd:
         return
     ident = r'[A-Za-z_][A-Za-z0-9_]*'
-    literal = lambda v: '$' not in v and '`' not in v
-    if all(re.match(r'^' + ident + r'\+?=', w) for w in cmd):
-        for w in cmd:
-            m = re.match(r'^(' + ident + r')(\+?)=(.*)$', w, re.S)
-            table[m.group(1)] = [m.group(3)] if (not m.group(2) and literal(m.group(3))) else None
+    assign = re.compile(r'^(' + ident + r')(\+?)=(.*)$', re.S)
+
+    def value(m):
+        v = m.group(3)
+        if m.group(2):
+            return None                                     # NAME+=...
+        if re.match(r'^' + MKTEMP_CALL + r'$', v):
+            return [TEMP_MARK]                              # NAME="$(mktemp -d)"
+        return [v] if ('$' not in v and '`' not in v) else None
+
+    words = list(cmd)
+    conditional = False
+    while words and words[0] in KEYWORDS:                   # then OUT=x, do OUT=x, ! OUT=x
+        words = words[1:]
+        conditional = True
+    if not words:
         return
-    head = cmd[0]
-    if head == 'for' and len(cmd) >= 3 and cmd[2] == 'in' and re.match(r'^' + ident + r'$', cmd[1]):
-        words = cmd[3:]
-        table[cmd[1]] = words if words and all(literal(w) and '*' not in w for w in words) else None
+    if all(assign.match(w) for w in words):
+        for w in words:
+            m = assign.match(w)
+            table[m.group(1)] = value(m) if (sure and not conditional) else None
+        return
+    head = words[0]
+    if head == 'for' and len(words) >= 3 and words[2] == 'in' and re.match(r'^' + ident + r'$', words[1]):
+        items = words[3:]
+        ok = sure and items and all('$' not in w and '`' not in w and '*' not in w for w in items)
+        table[words[1]] = items if ok else None
         return
     if head in ('export', 'declare', 'typeset', 'local', 'readonly'):
-        for w in cmd[1:]:
-            m = re.match(r'^(' + ident + r')(\+?)=(.*)$', w, re.S)
+        for w in words[1:]:
+            m = assign.match(w)
             if m:
-                table[m.group(1)] = [m.group(3)] if (not m.group(2) and literal(m.group(3))) else None
+                table[m.group(1)] = value(m) if (sure and not conditional) else None
         return
     if head in ('read', 'unset', 'mapfile', 'readarray', 'getopts', 'printf', 'select'):
-        for w in cmd[1:]:
+        for w in words[1:]:
             if re.match(r'^' + ident + r'$', w):
                 table[w] = None
 
@@ -794,7 +838,11 @@ def expand_target(raw, whole, cwd):
     t = raw.replace('$$', '0')
     if cwd:
         t = t.replace('$(pwd)', cwd).replace('`pwd`', cwd)
-    t = t.replace('$(git rev-parse --show-toplevel)', project_root())
+    if '$(git rev-parse --show-toplevel)' in t:
+        state, top = git_out(cwd, 'rev-parse', '--show-toplevel') if cwd else ('unknown', '')
+        if state != 'ok' or not top.strip():
+            return None
+        t = t.replace('$(git rev-parse --show-toplevel)', real(top.strip()))
     if '`' in t or '$(' in t:
         return None
     out = ['']
@@ -809,6 +857,17 @@ def expand_target(raw, whole, cwd):
     return None if any('$' in o for o in out) else out
 
 
+def tilde(t):
+    """A path that starts with ~ written out: ~ and ~/x for this user, ~name for another.
+    None when the name is no user (the shell would then leave it as it is; the guard stops)."""
+    if not t.startswith('~'):
+        return t
+    if t == '~' or t.startswith('~/'):
+        return HOME + t[1:]
+    full = os.path.expanduser(t)
+    return None if full.startswith('~') else full
+
+
 def repo_of(path, root):
     """The repository a path belongs to: the nearest folder with a .git between the path and
     the project folder, else the project folder."""
@@ -820,21 +879,41 @@ def repo_of(path, root):
     return root
 
 
-def spell_out(t, cwd):
+def spell_out(t, cwd, raw=None):
     """A target with a brace list or a wildcard, written out as the shell would: {a,b} becomes
-    two targets, and s* becomes the names it matches. A wildcard that matches nothing deletes
-    nothing. The bare forms *, ./* and x/* are left as they are: they have rules of their own."""
+    two targets, also when nested, and s* becomes the names it matches. A wildcard that matches
+    nothing deletes nothing. The bare forms *, ./* and x/* are left as they are: they have
+    rules of their own. What cannot be written out in full (a range like {1..3}, too many
+    results) is stopped, never cut short."""
     import glob
-    out = [t]
-    m = re.search(r'\{([^{}]*,[^{}]*)\}', t)
-    if m:
-        out = [t[:m.start()] + part + t[m.end():] for part in m.group(1).split(',')]
+    raw = raw or t
+    out, guard = [t], 0
+    while True:
+        k = next((i for i, o in enumerate(out) if re.search(r'\{[^{}]*,[^{}]*\}', o)), None)
+        if k is None:
+            break
+        o = out.pop(k)
+        m = re.search(r'\{([^{}]*,[^{}]*)\}', o)
+        out[k:k] = [o[:m.start()] + part + o[m.end():] for part in m.group(1).split(',')]
+        guard += 1
+        if guard > 200 or len(out) > 64:
+            raise Block(f"rm -r on '{raw}': the brace list stands for too many paths to check.",
+                        "Name the folders one by one.")
+    if any('{' in o and '}' in o for o in out):
+        raise Block(f"rm -r on '{raw}': the guard cannot write out this brace expression.",
+                    "Name the folders one by one.")
     final = []
     for o in out:
         tail = o.rstrip('/').rsplit('/', 1)[-1]
-        if any(c in o for c in '*?[') and tail not in ('*', '.*') and cwd:
-            pattern = o if os.path.isabs(o) else os.path.join(cwd, o)
-            final += glob.glob(pattern)[:200]
+        if any(c in o for c in '*?[') and tail not in ('*', '.*'):
+            if not cwd and not os.path.isabs(o):
+                final.append(o)         # no known folder: the caller stops a relative target
+                continue
+            found = glob.glob(o if os.path.isabs(o) else os.path.join(cwd, o))
+            if len(found) > 200:
+                raise Block(f"rm -r on '{raw}': the wildcard matches more than 200 paths.",
+                            "Name the folders you mean.")
+            final += found
         else:
             final.append(o)
     return final
@@ -853,17 +932,16 @@ def check_rm(args, cwd, whole):
             candidates = expand_target(raw, whole, cwd)
             if candidates is None:
                 names = re.findall(r'\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?', raw)
-                if names and '`' not in raw and re.match(r'^\$\{?[A-Za-z_]', raw) \
-                        and all(from_mktemp(v, whole) for v in names):
-                    continue
                 raise Block(f"rm -r on '{raw}': the target holds a variable the guard cannot resolve. "
                             "If it is empty, this deletes from the root.",
                             "Print the variable first, then delete the exact path.")
         written_out = []
         for t in candidates:
-            if t == '~' or t.startswith('~/'):
-                t = HOME + t[1:]
-            written_out += spell_out(t, cwd)
+            t = tilde(t)
+            if t is None:
+                raise Block(f"rm -r on '{raw}': the guard cannot tell whose home folder that is.",
+                            "Use the full path of the folder you mean.")
+            written_out += spell_out(t, cwd, raw)
         for t in written_out:
             star = t in ('*', '.*', './*', './.*') or t.endswith('/*') or t.endswith('/.*')
             base = t[:-1].rstrip('/') if star else t.rstrip('/')
@@ -916,15 +994,16 @@ def fed_by_narrow_find(cwd):
         if a.startswith('-') or a in ('(', '!'):
             break
         roots.append(a)
-    patterns = [args[k + 1] for k, a in enumerate(args[:-1]) if a in ('-name', '-iname', '-path', '-ipath')]
-    if not patterns or not all(q in REBUILDABLE for q in patterns):
+    if not plain_rebuildable_find(args):
         return False
     root = project_root()
     base = cwd or ROOT['path'] or HOME
     for r in roots or ['.']:
         if '$' in r or '`' in r:
             return False
-        t = HOME + r[1:] if (r == '~' or r.startswith('~/')) else r
+        t = tilde(r)
+        if t is None:
+            return False
         path = real(t if os.path.isabs(t) else os.path.join(base, t))
         if is_temp(path) or is_cache(path):
             continue
@@ -943,6 +1022,31 @@ def find_roots_and_patterns(args):
     return roots or ['.'], patterns
 
 
+def plain_rebuildable_find(args, extra_ok=()):
+    """True when a find expression is nothing but an AND of tests that select rebuildable names:
+    -name/-path with a name from REBUILDABLE, plus -type, -prune, -print, depth limits. An -o,
+    a '!', brackets or any other test or action can select something else, and then the find
+    does not count as narrow."""
+    k = 0
+    while k < len(args) and not args[k].startswith('-') and args[k] not in ('(', '!'):
+        k += 1                                      # the roots
+    seen_name = False
+    while k < len(args):
+        a = args[k]
+        if a in ('-name', '-iname', '-path', '-ipath'):
+            if k + 1 >= len(args) or args[k + 1] not in REBUILDABLE:
+                return False
+            seen_name = True
+            k += 2
+        elif a in ('-type', '-maxdepth', '-mindepth'):
+            k += 2
+        elif a in ('-prune', '-print', '-print0', '-depth', '-a', '-and') or a in extra_ok:
+            k += 1
+        else:
+            return False
+    return seen_name
+
+
 def check_find(args, cwd):
     cwd = cwd or ROOT['path'] or HOME
     if '-delete' not in args and not ('-exec' in args and 'rm' in args):
@@ -950,10 +1054,13 @@ def check_find(args, cwd):
     roots, patterns = find_roots_and_patterns(args)
     filtered = bool(patterns) or any(a in ('-regex', '-mtime', '-mmin', '-newer', '-size', '-empty') for a in args)
     everything = any(q.strip('*?.') == '' for q in patterns)
-    rebuildable = bool(patterns) and all(q in REBUILDABLE for q in patterns)
+    rebuildable = plain_rebuildable_find(args, extra_ok=('-delete',))
     root = project_root()
     for r in roots:
-        t = HOME + r[1:] if (r == '~' or r.startswith('~/')) else re.sub(r'\$\{?HOME\}?', HOME, r)
+        t = tilde(re.sub(r'\$\{?HOME\}?', HOME, r))
+        if t is None:
+            raise Block(f"find with a delete on '{r}': the guard cannot tell whose home folder that is.",
+                        "Use the full path.")
         path = real(t if os.path.isabs(t) else os.path.join(cwd, t))
         if is_temp(path) or is_cache(path):
             continue

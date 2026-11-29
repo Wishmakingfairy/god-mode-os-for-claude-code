@@ -46,7 +46,9 @@ Strings that look like secrets (API keys, tokens, private keys, `password=...`) 
 At the next session start only your requests, the to-do list and the file paths are given back
 to Claude. The end of the last reply stays in the `.md` file for you to read and is not given
 back, because a reply can quote a web page. `/clear` deletes the saved state for that project.
-Delete the folder at any time. `GMOS_STATE=0` turns the feature off.
+The install guard stops Claude from writing into that folder itself, so a state file
+cannot be planted for the next session. Delete the folder at any time. `GMOS_STATE=0` turns
+the feature off.
 
 ## Auditing it yourself
 

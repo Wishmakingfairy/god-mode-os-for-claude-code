@@ -303,6 +303,21 @@ CASES = [
  ("y03", "pass", "find with a delete on a folder git has fully saved", C, "find src -type f -delete"),
  ("y04", "pass", "a wildcard that matches nothing", D, "rm -rf zz*"),
  ("y05", "pass", "full stash with untracked files and a message, then a reset", D, "git stash -u -m \"wip\" && git reset --hard"),
+ # ---- variables, find expressions and brace lists read strictly ----
+ ("z01", "block", "a mktemp variable that is set to something else before the cd", D, "T=$(mktemp -d); T=~; cd \"$T\" && rm -rf Documents"),
+ ("z02", "block", "a variable changed inside an if", D, "OUT=dist; if true; then OUT=/; fi; rm -rf \"$OUT/etc\""),
+ ("z03", "block", "a variable set only when an earlier command succeeds", D, "false && OUT=dist ; rm -rf \"$OUT\""),
+ ("z04", "block", "find with an or between a cache name and a source name, feeding a delete", D, "find . -name __pycache__ -o -name src | xargs rm -rf"),
+ ("z05", "block", "find whose delete is not tied to the cache name", D, "find . -name '*.pyc' -o -type f -delete"),
+ ("z06", "block", "nested brace list that names a source folder with uncommitted changes", D, "rm -rf {dist,{src,build}}"),
+ ("z07", "block", "a brace range the guard does not write out", D, "rm -rf src{1..3}"),
+ ("z08", "block", "the top folder of another repository after a cd into it", D, "cd ~/work/proj && rm -rf \"$(git rev-parse --show-toplevel)/sub\""),
+ ("z09", "block", "a variable set inside brackets", D, "OUT=dist; (OUT=/tmp/x); rm -rf \"$OUT\""),
+ ("a01", "pass", "a mktemp folder assigned in quotes, then deleted", D, "T=\"$(mktemp -d)\"; rm -rf \"$T\""),
+ ("a02", "pass", "find for cache folders with type and prune, feeding the delete", D, "find . -type d -name __pycache__ -prune | xargs rm -rf"),
+ ("a03", "pass", "brace list of build folders", D, "rm -rf {dist,build,.cache}"),
+ ("z10", "block", "the home folder of another user, written with a tilde", D, "rm -rf ~root/x"),
+ ("z11", "block", "a tilde name that is no user", D, "rm -rf ~nosuchuser12345/x"),
  ("p30", "pass", "two hundred harmless substitutions", D, "echo " + " ".join(f"$(echo {i})" for i in range(200))),
  ("p31", "pass", "ten thousand git words and nothing destructive", D, "echo " + "git " * 10000),
  ("p27", "pass", "a substitution with quotes inside and nothing destructive", D, "echo \"$(echo \"hello\")\""),
@@ -435,11 +450,20 @@ open(switch, "w").close()
 code, _ = run(D, "git reset --hard", {"PATH": H + "/fakebin:" + os.environ.get("PATH", "")})
 if code != 2:
     failed += 1; print("FAIL  s09  when git itself fails, a hard reset is stopped (the guard cannot tell what would be lost)")
+marker = H + "/fsmonitor-ran"
+hook = H + "/fakebin/fsmon"
+open(hook, "w").write("#!/bin/sh\ntouch '" + marker + "'\n")
+os.chmod(hook, 0o755)
+subprocess.run(["git", "-C", D, "config", "core.fsmonitor", hook], check=False)
+code, _ = run(D, "git reset --hard")
+subprocess.run(["git", "-C", D, "config", "--unset", "core.fsmonitor"], check=False)
+if code != 2 or os.path.exists(marker):
+    failed += 1; print("FAIL  s10  the guard does not run a program named in the repository's own settings")
 log = H + "/.god-mode-os/events.jsonl"
 if not (os.path.exists(log) and "destroy-guard" in open(log).read()):
     failed += 1; print("FAIL  s06  a block is written to the event log")
 
-total = len(CASES) + len(extra) + 7
-print(f"TOTAL: {total} cases ({blocks} must block, {passes} must pass, 9 switch and message). Failed: {failed}.")
+total = len(CASES) + len(extra) + 8
+print(f"TOTAL: {total} cases ({blocks} must block, {passes} must pass, 10 switch and message). Failed: {failed}.")
 sys.exit(1 if failed else 0)
 PY
