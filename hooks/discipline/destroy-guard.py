@@ -16,8 +16,8 @@
 #
 # Off switch: GMOS_DESTROY_GUARD=0. Honors the kill switch and GMOS_ADMIN_OVERRIDE=1.
 # It reads words, not intent. A command hidden in a script file, an alias or a variable gets
-# past it. A command it cannot split (unbalanced quotes) is stopped only when it holds one of the
-# destructive words; on any other internal error the command goes through (fail open).
+# past it. A command it cannot check in full (unbalanced quotes, too long, too nested, an error
+# inside the guard) is stopped when it holds one of the destructive words, and passes otherwise.
 # Exit 0 = allow. Exit 2 + stderr = block.
 import json, os, re, shlex, subprocess, sys, time
 
@@ -37,6 +37,25 @@ SQL_DELETE = re.compile(r'\bdelete\s+from\s+[^;]*', re.I)
 class Block(Exception):
     def __init__(self, what, safer):
         self.what, self.safer = what, safer
+
+
+class TooComplex(Exception):
+    """The command needs more work than the guard allows itself."""
+
+
+# A hook that runs out of time lets the command through. So the guard gives itself a fixed
+# amount of work and decides before that runs out.
+MAX_SCANS = 300
+MAX_CHARS = 600000
+MAX_SUBSTITUTIONS = 80
+WORK = {'scans': 0, 'chars': 0}
+
+
+def spend(text):
+    WORK['scans'] += 1
+    WORK['chars'] += len(text)
+    if WORK['scans'] > MAX_SCANS or WORK['chars'] > MAX_CHARS:
+        raise TooComplex()
 
 
 def real(path):
@@ -184,10 +203,22 @@ def substitutions(text):
     once counting brackets with quotes in mind and once counting brackets only. Reading too
     much costs a false stop now and then. Reading too little would let a delete through.
     """
-    found, n = [], len(text)
+    found, seen, n = [], set(), len(text)
+
+    def add(inner):
+        if inner.strip() and inner not in seen:
+            seen.add(inner)
+            found.append(inner)
+            if len(found) > MAX_SUBSTITUTIONS:
+                raise TooComplex()
+
+    starts = 0
     i = text.find('$(')
     while i != -1:
         if not text.startswith('$((', i):
+            starts += 1
+            if starts > MAX_SUBSTITUTIONS:
+                raise TooComplex()
             for quote_aware in (True, False):
                 depth, j, q = 1, i + 2, ''
                 while j < n and depth:
@@ -206,22 +237,43 @@ def substitutions(text):
                     elif d == ')':
                         depth -= 1
                     j += 1
-                inner = text[i + 2:j - 1] if depth == 0 else text[i + 2:]
-                if inner not in found:
-                    found.append(inner)
+                add(text[i + 2:j - 1] if depth == 0 else text[i + 2:])
         i = text.find('$(', i + 2)
-    ticks = [k for k, c in enumerate(text) if c == '`' and (k == 0 or text[k - 1] != '\\')]
+
+    # a backtick is escaped only when an odd number of backslashes stands in front of it
+    ticks = []
+    for k, c in enumerate(text):
+        if c == '`':
+            run = 0
+            while k - run - 1 >= 0 and text[k - run - 1] == '\\':
+                run += 1
+            if run % 2 == 0:
+                ticks.append(k)
+    if len(ticks) > 2 * MAX_SUBSTITUTIONS:
+        raise TooComplex()
     for k in range(0, len(ticks) - 1):
-        inner = text[ticks[k] + 1:ticks[k + 1]]
-        if inner not in found:
-            found.append(inner)
-    if len(ticks) % 2 == 1 and text[ticks[-1] + 1:] not in found:
-        found.append(text[ticks[-1] + 1:])
+        add(text[ticks[k] + 1:ticks[k + 1]])
+    if len(ticks) % 2 == 1:
+        add(text[ticks[-1] + 1:])
     return found
 
 
 # Quoting the guard cannot read reliably: a quote inside ${ }, or a $'...' string.
-AMBIGUOUS_QUOTING = re.compile(r"""\$\{[^}]*['"]|\$'""")
+# Also a quote inside $( ) or backticks: the inside starts a quoting context of its own.
+AMBIGUOUS_QUOTING = re.compile(r"""\$\{[^}]*['"]|\$['"]|\$\([^)]*['"]|`[^`]*['"]""")
+
+
+def blind_check(text, cwd):
+    """Read the text as if no quote and no backslash were there: split it on every control
+    character and check each piece with the full rules. Used when the guard cannot be sure
+    where quotes begin and end. Text that only mentions a command inside a sentence still
+    passes, because a piece is checked by its first word."""
+    plain = text.replace('\\\n', '').replace('\\', '').replace('"', '').replace("'", '')
+    for piece in re.split(r'[;&|\n(){}`]+', plain):
+        words = piece.replace('$', ' $').split()
+        words = [w for w in words if w != '$']
+        if words:
+            check_simple(words, cwd, text, 0, blind=True)
 
 
 # Commands that take a here-document as plain text: it goes to a file, a message or a filter.
@@ -423,7 +475,7 @@ def check_sql(text, tool):
                         "Add a WHERE clause, or take a backup first.")
 
 
-def check_simple(cmd, cwd, whole, depth):
+def check_simple(cmd, cwd, whole, depth, blind=False):
     cmd = strip_prefix(cmd)
     if not cmd:
         return
@@ -433,15 +485,21 @@ def check_simple(cmd, cwd, whole, depth):
     if name in SHELLS and '-c' in args:
         k = args.index('-c')
         if k + 1 < len(args):
-            scan(args[k + 1], cwd, depth + 1)
+            if blind:
+                check_simple(args[k + 1:], cwd, whole, depth, blind=True)
+            else:
+                scan(args[k + 1], cwd, depth + 1)
         return
     if name == 'eval' and args:
-        scan(' '.join(args), cwd, depth + 1)
+        if blind:
+            check_simple(args, cwd, whole, depth, blind=True)
+        else:
+            scan(' '.join(args), cwd, depth + 1)
         return
     if name in ('npx', 'bunx', 'pnpm', 'yarn', 'bundle', 'uv', 'poetry') and args:
         rest = [a for a in args if a not in ('exec', 'run', 'dlx', '-y', '--yes')]
         if rest:
-            check_simple(rest, cwd, whole, depth)
+            check_simple(rest, cwd, whole, depth, blind)
         return
 
     if name == 'rm':
@@ -483,11 +541,9 @@ def check_simple(cmd, cwd, whole, depth):
 def scan(text, cwd, depth=0):
     if depth > 4 or not text.strip():
         return
-    if AMBIGUOUS_QUOTING.search(text):
-        m = ROUGH.search(text)
-        if m:
-            raise Block(f"this command uses quoting the guard cannot read reliably, and it contains `{m.group(0).strip()[:40]}`.",
-                        "Run the destructive part as its own plain command, or let the user run it.")
+    spend(text)
+    if depth == 0 and AMBIGUOUS_QUOTING.search(text):
+        blind_check(text, cwd)
     text, bodies = normalize(text)
     for kinds, body, quoted in bodies:
         # Only a body that is fed to a shell is read as commands.
@@ -510,9 +566,6 @@ def scan(text, cwd, depth=0):
                     what = kind[5:] if kind.startswith('code:') else 'a'
                     raise Block(f"a program in a here-document ({what}) contains `{m.group(0).strip()[:40]}`.",
                                 "Put the program in a file the user can read, or let the user run it.")
-    # command substitutions on the command line are commands too
-    for inner in substitutions(text):
-        scan(inner, cwd, depth + 1)
     try:
         tokens = tokenize(text)
     except ValueError:
@@ -522,9 +575,12 @@ def scan(text, cwd, depth=0):
         if m:
             raise Block(f"the guard could not read this command fully, and it contains `{m.group(0).strip()[:40]}`.",
                         "Fix the quoting, or run the destructive part as its own command.")
-        return
+        tokens = []
     for cmd in split_commands(tokens):
         check_simple(cmd, cwd, text, depth)
+    # command substitutions on the command line are commands too
+    for inner in substitutions(text):
+        scan(inner, cwd, depth + 1)
 
 
 def log(reason):
@@ -548,7 +604,19 @@ def main():
     command = (data.get('tool_input') or {}).get('command') or ''
     cwd = data.get('cwd') or os.getcwd()
     try:
-        scan(command, cwd)
+        try:
+            scan(command, cwd)
+        except Block:
+            raise
+        except Exception as e:
+            # Out of budget, or an error inside the guard. Do not let the command through
+            # unseen when it holds a destructive word.
+            m = ROUGH.search(command) or CODE_DESTROY.search(command)
+            if m:
+                why = ('is too long or too nested for the guard to check in full'
+                       if isinstance(e, TooComplex) else 'could not be checked')
+                raise Block(f"this command {why}, and it contains `{m.group(0).strip()[:40]}`.",
+                            "Run the destructive part as its own plain command, or let the user run it.")
     except Block as b:
         log(b.what)
         sys.stderr.write(
