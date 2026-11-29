@@ -80,7 +80,7 @@ echo "============================================================"
 echo "  god-mode-os smoke test"
 echo "============================================================"
 echo ""
-echo "Tests every load-bearing README claim against the real code."
+echo "Runs the install and hook checks against the real code."
 echo "PASS = verified true. WARN = soft (timing, machine-dependent)."
 echo "FAIL = false (would block ship)."
 [ "$VERBOSE" = "0" ] && echo "Pass -v / --verbose to see how each check was performed."
@@ -96,19 +96,25 @@ DEPS=$(grep -E "^command -v (jq|python3)" "$REPO/install.sh" | wc -l | tr -d ' '
 
 # ════════════════════════════════════════════════════════════════════
 echo ""
-echo "[hard] CLAIM 2: 'Default install creates 6 hooks + 5 settings.json entries'"
+echo "[hard] CLAIM 2: 'Default install creates 8 hooks + 7 settings.json entries'"
 gmos_run "$REPO/install.sh" discipline >/dev/null 2>&1
 HOOKS=$(find "$TEST_HOME/.claude/hooks" -type l 2>/dev/null | wc -l | tr -d ' ')
-[ "$HOOKS" = "6" ] \
-    && ok "6 hook symlinks created" \
+[ "$HOOKS" = "8" ] \
+    && ok "8 hook symlinks created" \
           "counted symlinks in test HOME's .claude/hooks/" \
-    || no "expected 6 hooks, found $HOOKS"
+    || no "expected 8 hooks, found $HOOKS"
 
 ENTRIES=$(jq '[.hooks[][].hooks[]] | length' "$TEST_HOME/.claude/settings.json" 2>/dev/null)
-[ "$ENTRIES" = "5" ] \
-    && ok "5 hook entries in settings.json (2 PreToolUse + 2 Stop + 1 SessionStart)" \
+[ "$ENTRIES" = "7" ] \
+    && ok "7 hook entries in settings.json (4 PreToolUse + 2 Stop + 1 SessionStart)" \
           "ran ./install.sh, counted entries via jq" \
-    || no "expected 5 entries, found $ENTRIES"
+    || no "expected 7 entries, found $ENTRIES"
+
+PY_ENTRY=$(jq -r '[.hooks.PreToolUse[].hooks[].command | select(test("^python3 .*dash-guard\\.py$"))] | length' "$TEST_HOME/.claude/settings.json" 2>/dev/null)
+[ "$PY_ENTRY" = "1" ] \
+    && ok "dash-guard is registered to run with python3" \
+          "looked for one PreToolUse command that starts with python3 and ends in dash-guard.py" \
+    || no "expected 1 python3 dash-guard entry, found $PY_ENTRY"
 
 # ════════════════════════════════════════════════════════════════════
 echo ""
@@ -221,13 +227,11 @@ done
 
 # ════════════════════════════════════════════════════════════════════
 echo ""
-echo "[hard] CLAIM 10: 'Demo assets exist (4 GIFs + 8 before/after PNGs)'"
-GIF_COUNT=$(ls "$REPO"/docs/demos/*.gif 2>/dev/null | wc -l | tr -d ' ')
-PNG_COUNT=$(ls "$REPO"/docs/demos/before-after/*.png 2>/dev/null | wc -l | tr -d ' ')
-[ "$GIF_COUNT" = "4" ] && ok "4 GIFs in docs/demos/" "ls counted them" \
-                          || no "expected 4 GIFs, found $GIF_COUNT"
-[ "$PNG_COUNT" = "8" ] && ok "8 before/after PNGs (4 pairs)" "ls counted them" \
-                          || no "expected 8 PNGs, found $PNG_COUNT"
+echo "[hard] CLAIM 10: 'The README images exist'"
+for img in banner.png results.png; do
+    [ -f "$REPO/docs/$img" ] && ok "docs/$img present" "checked the file" \
+                             || no "docs/$img is missing"
+done
 
 # ════════════════════════════════════════════════════════════════════
 echo ""
@@ -237,7 +241,7 @@ echo "============================================================"
 echo ""
 if [ "$HARD_FAIL" = "0" ]; then
     if [ "$SOFT_WARN" = "0" ]; then
-        echo "  Every load-bearing README claim is TRUE on this machine."
+        echo "  Every install and hook check passed on this machine."
     else
         echo "  Behavioural claims all true. Soft warnings on timing only."
     fi
