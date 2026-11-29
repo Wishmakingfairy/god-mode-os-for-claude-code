@@ -80,15 +80,18 @@ def tokenize(text):
 
 def normalize(text):
     """Read the command the way a shell does, as far as this guard needs it.
-    Returns (one-line text, bodies of here-documents that are fed to a shell).
+    Returns (one-line text, here-document bodies as a list of (kind, body)).
     - a line break outside quotes ends a command, so it becomes ';'
     - a '#' that starts a word outside quotes begins a comment, which is dropped
-    - the body of a here-document is data, so it is taken out; when the command it feeds is a
-      shell, the body is returned to be scanned as commands
+    - the body of a here-document is taken out of the line. kind says what to do with it:
+      'data' (text for a file or a message), 'sql:<client>' or 'commands' (everything else,
+      for example a shell, source, ssh). When in doubt it is 'commands'.
     """
-    out, shell_bodies, pending = [], [], []
+    out, bodies, pending = [], [], []
     i, n, quote = 0, len(text), ''
     line_start = 0          # index in out where the current line began
+    word_start = True       # True when the next character begins a new word
+    arith = 0               # depth of (( ... )), where << is a bit shift
     while i < n:
         ch = text[i]
         if quote:
@@ -101,43 +104,99 @@ def normalize(text):
         if ch == '\\' and i + 1 < n:
             if text[i + 1] == '\n':
                 i += 2; continue        # line continuation
-            out.append(ch); out.append(text[i + 1]); i += 2; continue
+            out.append(ch); out.append(text[i + 1]); i += 2
+            word_start = False          # an escaped character is part of a word
+            continue
         if ch in ('"', "'"):
-            quote = ch; out.append(ch); i += 1; continue
-        if ch == '#' and (i == 0 or text[i - 1] in ' \t\n;&|('):
+            quote = ch; out.append(ch); i += 1; word_start = False; continue
+        if ch == '#' and word_start:
             while i < n and text[i] != '\n':
                 i += 1
             continue
-        if text.startswith('<<', i) and not text.startswith('<<<', i):
-            m = re.match(r'<<(-?)[ \t]*(["\']?)([A-Za-z_][A-Za-z0-9_]*)\2', text[i:])
-            if m:
-                so_far = ''.join(out[line_start:])
-                last = re.split(r'[;&|]', so_far)[-1].split()
-                while last and (re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', last[0]) or os.path.basename(last[0]) in WRAPPERS):
-                    last = last[1:]
-                feeds_shell = bool(last) and os.path.basename(last[0]) in SHELLS
-                pending.append((m.group(3), bool(m.group(1)), feeds_shell))
-                i += m.end(); continue
+        if text.startswith('((', i):
+            arith += 1; out.append('(('); i += 2; word_start = True; continue
+        if arith and text.startswith('))', i):
+            arith -= 1; out.append('))'); i += 2; word_start = True; continue
+        if not arith and text.startswith('<<', i) and not text.startswith('<<<', i):
+            j = i + 2
+            strip_tabs = j < n and text[j] == '-'
+            if strip_tabs:
+                j += 1
+            while j < n and text[j] in ' \t':
+                j += 1
+            # the end word: everything up to a blank or an operator, quotes and backslashes removed
+            word, q = [], ''
+            while j < n:
+                c = text[j]
+                if q:
+                    if c == q:
+                        q = ''
+                    else:
+                        word.append(c)
+                elif c in ('"', "'"):
+                    q = c
+                elif c == '\\' and j + 1 < n:
+                    j += 1; word.append(text[j])
+                elif c in ' \t\n;&|()<>':
+                    break
+                else:
+                    word.append(c)
+                j += 1
+            if word:
+                pending.append((''.join(word), strip_tabs))
+                out.append(' ')
+                i = j; word_start = True
+                continue
         if ch == '\n':
             i += 1
-            for word, strip_tabs, feeds_shell in pending:
-                body = []
-                while i < n:
-                    j = text.find('\n', i)
-                    j = n if j == -1 else j
-                    line = text[i:j]
-                    i = min(j + 1, n)
-                    if (line.lstrip('\t') if strip_tabs else line) == word:
-                        break
-                    body.append(line)
-                if feeds_shell:
-                    shell_bodies.append('\n'.join(body))
-            pending = []
+            if pending:
+                kind = heredoc_kind(''.join(out[line_start:]))
+                for word, strip_tabs in pending:
+                    body, closed = [], False
+                    while i < n:
+                        j = text.find('\n', i)
+                        j = n if j == -1 else j
+                        line = text[i:j]
+                        i = min(j + 1, n)
+                        if (line.lstrip('\t') if strip_tabs else line) == word:
+                            closed = True
+                            break
+                        body.append(line)
+                    # an end word that never comes: do not trust that the rest was only text
+                    bodies.append((kind if closed else 'commands', '\n'.join(body)))
+                pending = []
             out.append(' ; ')
             line_start = len(out)
+            word_start = True
             continue
         out.append(ch); i += 1
-    return ''.join(out), shell_bodies
+        word_start = ch in ' \t;&|()'
+    return ''.join(out), bodies
+
+
+# Commands that take a here-document as plain text: it goes to a file, a message or a filter.
+DATA_SINKS = {'cat', 'tee', 'git', 'gh', 'jq', 'sed', 'awk', 'grep', 'wc', 'sort', 'head', 'tail',
+              'tr', 'cut', 'diff', 'patch', 'curl', 'mail', 'python', 'python3', 'node', 'ruby',
+              'perl', 'pbcopy', 'base64', 'shasum', 'md5', 'md5sum'}
+
+
+def heredoc_kind(line):
+    """What a here-document on this line is: 'data', 'sql:<client>' or 'commands'."""
+    kind = 'data'
+    for part in re.split(r'[;&|]+', line):
+        words = part.split()
+        while words and (re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', words[0])
+                         or os.path.basename(words[0]) in WRAPPERS or words[0].startswith('-')):
+            words = words[1:]
+        if not words:
+            continue
+        name = os.path.basename(words[0].strip('({'))
+        if name in DB_CLIENTS:
+            if kind == 'data':
+                kind = 'sql:' + name
+        elif name not in DATA_SINKS:
+            return 'commands'
+    return kind
 
 
 # Used only when a command cannot be read: a rough check that errs on the side of stopping.
@@ -361,9 +420,12 @@ def check_simple(cmd, cwd, whole, depth):
 def scan(text, cwd, depth=0):
     if depth > 4 or not text.strip():
         return
-    text, shell_bodies = normalize(text)
-    for body in shell_bodies:
-        scan(body, cwd, depth + 1)
+    text, bodies = normalize(text)
+    for kind, body in bodies:
+        if kind == 'commands':
+            scan(body, cwd, depth + 1)
+        elif kind.startswith('sql:'):
+            check_sql(body, kind[4:])
     # command substitutions are commands too
     for inner in re.findall(r'\$\(([^()]*)\)', text) + re.findall(r'`([^`]*)`', text):
         scan(inner, cwd, depth + 1)
