@@ -112,27 +112,15 @@ def normalize(text):
     line_start = 0          # index in out where the current line began
     word_start = True       # True when the next character begins a new word
     arith = 0               # depth of (( ... )), where << is a bit shift
-    parens = 0              # open brackets in the current unquoted stretch
-    outer = []              # bracket counts of the double-quoted strings we are inside of
     while i < n:
         ch = text[i]
-        if quote == "'":
+        if quote:
+            # quoted text goes through as it is: no comment is dropped and no here-document
+            # is taken out of text whose structure this reader cannot verify
             out.append(ch)
-            if ch == "'":
-                quote = ''
-            i += 1; continue
-        if quote == '"':
-            if ch == '\\' and i + 1 < n:
-                out.append(ch); out.append(text[i + 1]); i += 2; continue
-            if text.startswith('$(', i) and not text.startswith('$((', i):
-                # a substitution inside double quotes is a command line of its own: its
-                # comments, line breaks and here-documents count
-                out.append('$('); i += 2
-                outer.append(parens); parens = 0
-                quote = ''; word_start = True
-                continue
-            out.append(ch)
-            if ch == '"':
+            if ch == '\\' and quote == '"' and i + 1 < n:
+                out.append(text[i + 1]); i += 2; continue
+            if ch == quote:
                 quote = ''
             i += 1; continue
         if ch == '\\' and i + 1 < n:
@@ -148,19 +136,9 @@ def normalize(text):
                 i += 1
             continue
         if text.startswith('((', i):
-            arith += 1; parens += 2; out.append('(('); i += 2; word_start = True; continue
+            arith += 1; out.append('(('); i += 2; word_start = True; continue
         if arith and text.startswith('))', i):
-            arith -= 1; parens = max(0, parens - 2); out.append('))'); i += 2; word_start = True; continue
-        if ch == '(':
-            parens += 1
-        elif ch == ')':
-            if parens == 0 and outer:
-                # the substitution ends: back inside the double-quoted string around it
-                parens = outer.pop()
-                quote = '"'
-                out.append(')'); i += 1
-                continue
-            parens = max(0, parens - 1)
+            arith -= 1; out.append('))'); i += 2; word_start = True; continue
         if not arith and text.startswith('<<', i) and not text.startswith('<<<', i):
             j = i + 2
             strip_tabs = j < n and text[j] == '-'
@@ -283,43 +261,17 @@ def substitutions(text):
     return found
 
 
-def unclear_quoting(text):
-    """True when the text holds quoting the guard cannot read reliably: a $'...' or $"..."
-    string, a quote inside ${ }, $( ) or backticks (the inside starts a quoting context of
-    its own), or brackets inside those that do not pair up. One pass, no backtracking."""
-    stack = []          # the closers still expected, innermost last
-    tick = False        # inside backticks
-    i, n = 0, len(text)
-    while i < n:
-        c = text[i]
-        if c == '\\':
-            i += 2
-            continue
-        if c == '$' and i + 1 < n and text[i + 1] in '\'"':
-            return True
-        if c == '$' and i + 1 < n and text[i + 1] in '{(':
-            stack.append('}' if text[i + 1] == '{' else ')')
-            i += 2
-            continue
-        if stack and c in '({':
-            stack.append(')' if c == '(' else '}')
-        elif stack and c in ')}':
-            if stack[-1] != c:
-                return True         # a closer that does not match: the reading cannot be trusted
-            stack.pop()
-        elif c == '`':
-            tick = not tick
-        elif c in '\'"' and (stack or tick):
-            return True
-        i += 1
-    return False
-
-
 def blind_check(text, cwd):
-    """Read the text as if no quote and no backslash were there: split it on every control
-    character and check each piece with the full rules. Used when the guard cannot be sure
-    where quotes begin and end. Text that only mentions a command inside a sentence still
-    passes, because a piece is checked by its first word."""
+    """The second reading, done for every command: as if no quote and no backslash were
+    there. The text is cut at every control character and line break, and each piece is
+    checked with the full rules.
+
+    Shell quoting has too many corners for this guard to be sure where quoted text begins and
+    ends (an apostrophe in double quotes, quotes inside ${ } and $( ), $'...', a case pattern
+    that closes a bracket early). So it does not rely on that reading alone. The price: a line
+    or a bracketed piece that starts with a destructive command is stopped even when it is
+    only text, for example inside a quoted here-document. Text that mentions such a command
+    in the middle of a sentence passes, because a piece is checked by its first word."""
     plain = text.replace('\\\n', '').replace('\\', '').replace('"', '').replace("'", '')
     for piece in re.split(r'[;&|\n(){}`]+', plain):
         words = piece.replace('$', ' $').split()
@@ -363,6 +315,13 @@ def heredoc_kind(line):
                 kinds.add('code:' + name)
         if names[0] not in DATA_SINKS and names[0] not in DB_CLIENTS and names[0] not in CODE_RUNNERS:
             kinds.add('commands')
+        elif names[0] == 'git':
+            # git reads text from a here-document for these; anything else (bisect run,
+            # rebase --exec, an alias, -c with a command) may hand it to a shell
+            sub = next((w for w in names[1:] if not w.startswith('-')), '')
+            if sub not in ('commit', 'tag', 'notes', 'apply', 'am', 'hash-object', 'merge', 'stripspace') \
+                    or any(w in ('-c', '--exec', '-x') or w.startswith('--exec') for w in names[1:]):
+                kinds.add('commands')
     return kinds
 
 
@@ -658,20 +617,9 @@ def scan(text, cwd, depth=0):
     if depth > 4 or not text.strip():
         return
     spend(text)
-    raw = text
+    if depth == 0:
+        blind_check(text, cwd)      # the whole text, here-documents included, quotes ignored
     text, bodies = normalize(text)
-    # The quoting is judged on the command line without its here-documents: the quoted end
-    # word of a here-document (<<'EOF') is ordinary, and the usual way to pass a commit
-    # message is "$(cat <<'EOF' ... EOF)". The bodies have their own rules below.
-    if unclear_quoting(text):
-        # at every depth: the quote-blind reading of everything, bodies included, with the
-        # full rules; and the word-by-word fallback on the command line behind it, because
-        # the blind reading goes by the first word of each piece
-        blind_check(raw, cwd)
-        m = rough(text)
-        if m and depth == 0:
-            raise Block(f"this command uses quoting the guard cannot read reliably, and it contains `{m}`.",
-                        "Run the destructive part as its own plain command, or let the user run it.")
     for kinds, body, quoted in bodies:
         # Only a body that is fed to a shell is read as commands.
         if 'commands' in kinds:
