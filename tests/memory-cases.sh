@@ -156,6 +156,15 @@ mkdir -p "$HOME/repo/src" && git -C "$HOME/repo" init -q
 save_as "$TR" "$HOME/repo/src" s3
 [ -n "$(restore_as "$HOME/repo" startup s4)" ]; truth m63 $? "state saved from a sub-folder of a repository is found from its top folder"
 
+rm -rf "$STATE"
+TR3="$T/t3.jsonl"
+printf '%s\n' '{"type":"user","message":{"role":"user","content":"Log in to the admin page. The password is hunter2!! and the passphrase: open-sesame-99"}}' '{"type":"user","message":{"role":"user","content":"Then export the report."}}' > "$TR3"
+save_as "$TR3" "$HOME/proj" s6
+! grep -rq "hunter2\|open-sesame" "$STATE"; truth m65 $? "a password written out in a sentence is not stored"
+CTX3=$(restore_as "$HOME/proj" startup s7 | jq -r '.hookSpecificOutput.additionalContext // ""')
+! echo "$CTX3" | grep -q "\.md"; truth m66 $? "the context does not point Claude at the notes file (it holds the last reply)"
+[ "$(echo "$CTX3" | grep -c "Log in to the admin page")" = "1" ]; truth m67 $? "the first request is not repeated under the latest requests"
+
 rm -rf "$STATE" && mkdir -p "$STATE" && chmod 755 "$STATE"
 save_as "$TR" "$HOME/proj" s5
 MODE=$(stat -f %Lp "$STATE" 2>/dev/null || stat -c %a "$STATE" 2>/dev/null)

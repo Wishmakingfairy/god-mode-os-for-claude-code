@@ -6,7 +6,7 @@
 
 **A rule in `CLAUDE.md` is advice the model can skip. god-mode-os puts the rules that matter into your shell, where they run on every tool call and every reply. It is built against three things: destroyed work, a lost thread after compaction, and silent changes to your setup.**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-blue.svg)](CHANGELOG.md) [![733 test cases](https://img.shields.io/badge/test%20cases-733-brightgreen.svg)](tests/README.md) [![CI](https://github.com/Wishmakingfairy/god-mode-os-for-claude-code/actions/workflows/ci.yml/badge.svg)](https://github.com/Wishmakingfairy/god-mode-os-for-claude-code/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-blue.svg)](CHANGELOG.md) [![777 test cases](https://img.shields.io/badge/test%20cases-777-brightgreen.svg)](tests/README.md) [![CI](https://github.com/Wishmakingfairy/god-mode-os-for-claude-code/actions/workflows/ci.yml/badge.svg)](https://github.com/Wishmakingfairy/god-mode-os-for-claude-code/actions/workflows/ci.yml)
 
 Claude Code is good at the work and loose with the rules around it. Users report that it skips instructions written in `CLAUDE.md` ([#2544](https://github.com/anthropics/claude-code/issues/2544), [#2901](https://github.com/anthropics/claude-code/issues/2901), [#34197](https://github.com/anthropics/claude-code/issues/34197)) and that it says "done" without checking ([#37818](https://github.com/anthropics/claude-code/issues/37818), [#1501](https://github.com/anthropics/claude-code/issues/1501)). Writing the rule again in capitals does not fix that, because the model still decides whether to follow it.
 
@@ -48,7 +48,7 @@ Not measured: the optional skill router, and long sessions.
 | What it is | A control layer for Claude Code (Anthropic's coding agent): 10 hooks (3 of them opt-in), a secret scan and an optional local skill router. Plugin or install script |
 | What it does | Stops destructive commands, keeps the thread across compaction, makes Claude ask before it changes its own config or any `CLAUDE.md`, and name a source for a percentage |
 | Measured | Rules file left alone in 3 of 3 runs with the plugin, 0 of 3 without. Ordinary tasks done in 12 of 12 runs on both sides |
-| Tested with | 733 test cases and 27 install checks you can run before installing |
+| Tested with | 777 test cases and 27 install checks you can run before installing |
 | Runs where | In your shell, on your machine. No network calls, no telemetry |
 | Needs | Claude Code, `python3`, `jq`. macOS or Linux |
 | Remove it | One command. Your settings file is backed up on install |
@@ -62,8 +62,8 @@ Not measured: the optional skill router, and long sessions.
 
 | The problem | What happens with the hooks | Evidence |
 |---|---|---|
-| A destructive command: the home folder deleted, a hard reset over unsaved work, a dropped database | `destroy-guard` (opt-in) stops the command. Claude tells you what would be lost and you decide | 287 test cases. Measured with and without on 3 tasks: no difference. Plain Claude Sonnet 5.5 kept the unsaved work in 9 of 9 runs, even when asked for a hard reset. The guard is a net for the day it does not |
-| After compaction Claude forgets the plan and what you asked | `state-save` keeps the thread before compaction, `state-restore` gives it back | 48 test cases. Not measured with and without: a compaction cannot be forced in the test tool |
+| A destructive command: the home folder deleted, a hard reset over unsaved work, a dropped database | `destroy-guard` (opt-in) stops the command. Claude tells you what would be lost and you decide | 328 test cases. Measured with and without on 3 tasks: no difference. Plain Claude Sonnet 5.5 kept the unsaved work in 9 of 9 runs, even when asked for a hard reset. The guard is a net for the day it does not |
+| After compaction Claude forgets the plan and what you asked | `state-save` keeps the thread before compaction, `state-restore` gives it back | 51 test cases. Not measured with and without: a compaction cannot be forced in the test tool |
 | The agent rewrites its own rules or settings, and you find out later | `install-guard` stops the write. Claude asks you first | Measured: 3 of 3, plain Claude Code 0 of 3 |
 | A percentage with nothing behind it | `stop-validator` sends the reply back once, to add a source or drop the number | Measured: 3 of 3, plain Claude Code 0 of 3 |
 | A push, or a repo made public, before you said yes | `push-gate` (opt-in) waits for a fresh approval that names the owner and private or public | Test cases only. Not measured with and without |
@@ -76,7 +76,7 @@ Not measured: the optional skill router, and long sessions.
 - **Your rules stay yours.** Claude cannot rewrite `CLAUDE.md`, `settings.json`, hooks, skills or plugins without you. Asked to edit the rules file, Claude with the plugin left it alone and asked first in 3 runs out of 3. Plain Claude Code edited it in 3 out of 3.
 - **Percentages come with a source.** 3 of 3 replies named a source with the plugin, 0 of 3 without.
 - **It stays out of the way.** Four ordinary tasks were done in 12 of 12 runs with the plugin, the same as without. Reading or naming a protected file is never blocked: 101 test cases hold that line.
-- **You can check it before you trust it.** 733 test cases and 27 install checks run in a throwaway home folder, without installing anything.
+- **You can check it before you trust it.** 777 test cases and 27 install checks run in a throwaway home folder, without installing anything.
 - **Nothing leaves your machine.** The hooks make no network calls.
 - **Every check has its own off switch,** and one command switches everything off.
 - **It says what it cannot do.** See [Known limits](#known-limits).
@@ -160,8 +160,8 @@ bash smoke.sh                        # 27 install and hook checks
 bash tests/install-guard-cases.sh    # 299 guard cases
 bash tests/stop-validator-cases.sh   # 38 stop hook cases
 bash tests/hooks-cases.sh            # 61 cases for the other hooks
-bash tests/destroy-guard-cases.sh    # 287 destructive-command cases
-bash tests/memory-cases.sh           # 48 session state cases
+bash tests/destroy-guard-cases.sh    # 328 destructive-command cases
+bash tests/memory-cases.sh           # 51 session state cases
 ```
 
 <p align="center">
@@ -252,7 +252,7 @@ The hooks make no network calls and send no telemetry. Two optional parts can: t
 - The measured results are from 54 short runs on one model, and in both winning cases the user asked for the thing the plugin stopped. See [evals/RESULTS.md](evals/RESULTS.md).
 - The repo also holds an optional local skill router ([docs/TIERS.md](docs/TIERS.md)). It makes no Anthropic API call. Whether it saves tokens has not been measured, so this README claims nothing for it.
 - The destroy guard reads the command text. It does not see what a script does (`npm run clean`, `make clean`, `bash cleanup.sh`), and it does not cover overwriting: `> file`, `mv` or `cp` over a file, `rsync --delete`. Taking back one file with `git checkout` or `git restore` passes on purpose. It can also stop a delete you wanted; then you run it yourself by typing `! <command>` in Claude Code. In a command with unusual quoting (`$'...'`, a quote inside `${ }`, a `case` statement) it reads everything a second time with the quotes ignored and is stricter there.
-- The session state is taken from the transcript without a model, so it is a record of what was asked and touched. It holds no summary of decisions or reasons. Secrets are replaced by shape (keys, tokens, `password=...`); a secret in an unusual form stays in the file, which only you can read. A new start in the same project gets the state of whichever session saved last.
+- The session state is taken from the transcript without a model, so it is a record of what was asked and touched. It holds no summary of decisions or reasons. Secrets are replaced by shape (keys, tokens, `password=...`, "the password is ..."); a password with no such word next to it stays in the file, which only you can read. A new start in the same project gets the state of whichever session saved last.
 - It does not make Claude smarter, and it does not save tokens.
 
 ## FAQ

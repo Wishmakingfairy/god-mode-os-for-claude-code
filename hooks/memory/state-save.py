@@ -13,8 +13,9 @@
 # What is kept out:
 #   - text Claude Code inserted itself (skill bodies, compaction summaries, hook feedback,
 #     system reminders) and tool output: only what a person typed counts as a request
-#   - things that look like secrets (API keys, tokens, private keys, password=...) are replaced
-#     by [redacted]. This catches the common shapes, not every secret
+#   - things that look like secrets (API keys, tokens, private keys, "password=..." and
+#     "the password is ...") are replaced by [redacted]. This catches the common shapes, not
+#     every secret: a password with no such word next to it stays
 # The files hold text from your prompts, so they are readable by you only (mode 600, folder 700).
 #
 # Off switch: GMOS_STATE=0. Honors the kill switch. Never blocks: always exits 0.
@@ -35,7 +36,8 @@ SECRETS = re.compile(
     r'|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,}'
     r'|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}'
     r'|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]{0,4000}?(?:-----END [A-Z ]*PRIVATE KEY-----|$)')
-NAMED_SECRET = re.compile(r'(?i)\b(pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)(\s*[:=]\s*)(["\']?)[^\s"\']{4,}\3')
+NAMED_SECRET = re.compile(r'(?i)\b(pass(?:word|wd|phrase|code)?|pwd|secret|token|api[_-]?key|access[_-]?key|auth)'
+                          r'(\s*(?:[:=]|\bis\b)\s*)(["\']?)[^\s"\']{4,}\3')
 
 
 def project_folder(cwd):

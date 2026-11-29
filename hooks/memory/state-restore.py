@@ -87,7 +87,8 @@ def main():
              "if the new request is about something else."]
     if state.get('first_request'):
         lines.append('First request: ' + clip(state['first_request'], 300))
-    latest = [r for r in (state.get('latest_requests') or []) if isinstance(r, str)]
+    latest = [r for r in (state.get('latest_requests') or [])
+              if isinstance(r, str) and r != state.get('first_request')]
     if latest:
         lines.append('Latest requests:')
         lines += ['- ' + clip(r, 220) for r in latest[-3:]]
@@ -98,7 +99,8 @@ def main():
     files = [f for f in (state.get('edited_files') or []) if isinstance(f, str)]
     if files:
         lines.append('Files edited: ' + ', '.join(files[-8:]))
-    lines.append('Full notes, with the end of the last reply: ' + base + '.md')
+    # No pointer to the notes file: it holds the end of the last reply, which is kept away
+    # from Claude on purpose.
     text = '\n'.join(lines)
     if len(text) > LIMIT:
         text = text[:LIMIT - 1].rstrip() + '…'

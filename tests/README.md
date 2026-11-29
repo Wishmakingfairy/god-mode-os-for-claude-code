@@ -8,8 +8,8 @@ Nothing on your machine is touched. Each prints one line per case and exits 1 on
 | `install-guard-cases.sh` | Reading or naming a protected path passes; writing, moving or deleting one is blocked | 299 |
 | `stop-validator-cases.sh` | Unbacked file and number claims are blocked, the opt-in "tests pass" check works; honest replies pass | 38 |
 | `hooks-cases.sh` | session-retro, push-gate, dash-guard, folder rule and the plugin wiring behave as documented | 61 |
-| `destroy-guard-cases.sh` | Destructive shell commands are blocked (169 cases); build-folder deletes, caches, single files, ordinary git and commit messages that only name a command pass (109 cases) | 287 |
-| `memory-cases.sh` | The session state is saved outside the project, holds only typed requests with secrets replaced, and is given back only to the same project and session | 48 |
+| `destroy-guard-cases.sh` | Destructive shell commands are blocked (202 cases); build-folder deletes, caches, single files, ordinary git and commit messages that only name a command pass (117 cases) | 328 |
+| `memory-cases.sh` | The session state is saved outside the project, holds only typed requests with secrets replaced, and is given back only to the same project and session | 51 |
 
 ```bash
 bash tests/install-guard-cases.sh

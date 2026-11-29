@@ -28,7 +28,10 @@ for p in dirty clean; do
     git -C "$HOME/$p" add -A && git -C "$HOME/$p" commit -q -m first
 done
 echo two > "$HOME/dirty/src/a.txt"
-mkdir -p "$HOME/work/proj" && git -C "$HOME/work/proj" init -q
+mkdir -p "$HOME/work/proj/sub" && git -C "$HOME/work/proj" init -q
+git -C "$HOME/work/proj" config user.email t@example.com && git -C "$HOME/work/proj" config user.name t
+echo one > "$HOME/work/proj/sub/f.txt" && git -C "$HOME/work/proj" add -A && git -C "$HOME/work/proj" commit -q -m first
+echo two > "$HOME/work/proj/sub/f.txt"
 mkdir -p "$HOME/fakebin"
 printf '#!/bin/sh\necho "fatal: unable to read tree" >&2\nexit 128\n' > "$HOME/fakebin/git"
 chmod +x "$HOME/fakebin/git"
@@ -257,6 +260,49 @@ CASES = [
  ("q30", "pass", "compose run with a mount and an argument called down", D, "docker compose run --rm -v ./data:/data app ./import.sh down"),
  ("q31", "pass", "delete a source folder that git has fully saved", C, "rm -rf src"),
 
+ # ---- the conveniences must not become ways around the guard ----
+ ("v01", "block", "a well-known variable that the line itself sets to something else", D, "CLAUDE_PROJECT_DIR=/ ; rm -rf \"$CLAUDE_PROJECT_DIR/etc\""),
+ ("v02", "block", "an assignment that only stands inside quoted text", D, "echo \"OUT=dist\" ; rm -rf \"$OUT\""),
+ ("v03", "block", "a variable that is extended after it was set", D, "OUT=dist; OUT+=/../..; rm -rf \"$OUT\""),
+ ("v04", "block", "a cd target that merely contains the word mktemp", D, "cd \"$(echo ~; : mktemp)\" && rm -rf Documents"),
+ ("v05", "block", "a find with a name filter elsewhere on the line does not excuse another xargs", D, "find . -name '*.pyc' -print ; echo ~ | xargs rm -rf"),
+ ("v06", "block", "find on the home folder feeding a recursive delete", D, "find ~ -name '*.log' | xargs rm -rf"),
+ ("v07", "block", "find whose name pattern matches everything, feeding a recursive delete", D, "find . -name '*' | xargs rm -rf"),
+ ("v08", "block", "a stash of single paths is not a full stash", D, "git stash push src/a.txt && git reset --hard"),
+ ("v09", "block", "stash joined by a semicolon: it may have failed", D, "git stash ; git reset --hard"),
+ ("v10", "block", "a patch-mode stash is not a full stash", D, "git stash -p && git reset --hard"),
+ ("v11", "block", "TMPDIR set by the line itself", D, "export TMPDIR=~ ; rm -rf \"$TMPDIR/Documents\""),
+ ("v12", "block", "a variable read from input", D, "read OUT ; rm -rf \"$OUT\""),
+ ("w01", "pass", "a mktemp folder in a variable: cd into it and delete a sub-folder", D, "T=$(mktemp -d) && cd \"$T\" && rm -rf work"),
+ ("w02", "pass", "variable set on one line, build folder deleted on the next", D, "OUT=dist\nrm -rf \"$OUT\""),
+ ("w03", "pass", "find with a real name filter in the project, feeding the delete directly", D, "find src -name '*.egg-info' | xargs rm -rf"),
+ # ---- from the reviewer's recheck ----
+ ("x01", "block", "a stash that keeps the index is not a full stash", D, "git stash --keep-index && git checkout ."),
+ ("x02", "block", "stash, then pop: the changes are back before the reset", D, "git stash && git stash pop && git reset --hard"),
+ ("x03", "block", "a stash in another repository does not save this one", D, "git -C ../clean stash && git reset --hard"),
+ ("x04", "block", "stash --help saves nothing", D, "git stash --help && git reset --hard"),
+ ("x05", "block", "stash that may have failed, then a reset", D, "git stash || true; git reset --hard"),
+ ("x06", "block", "reset that runs only when the commit failed", D, "git commit -am x || git reset --hard"),
+ ("x07", "block", "find with a delete on a source folder with uncommitted changes", D, "find src -delete"),
+ ("x08", "block", "the same with a type filter", D, "find src -type f -delete"),
+ ("x09", "block", "find by a folder name that is not a cache name, feeding a recursive delete", D, "find . -name 'src' | xargs rm -rf"),
+ ("x10", "block", "find by file type with a delete while such files have uncommitted changes", D, "find . -name '*.txt' -delete"),
+ ("x11", "block", "a wildcard that matches a source folder with uncommitted changes", D, "rm -rf s*"),
+ ("x12", "block", "a brace list that names a source folder with uncommitted changes", D, "rm -rf {src,dist}"),
+ ("x13", "block", "a folder with uncommitted changes inside a repository below the session folder", W, "rm -rf ./proj/sub"),
+ ("x14", "block", "clean in every submodule, written without quotes", D, "git submodule foreach --recursive git clean -fdx"),
+ ("x15", "block", "delete every resource in a namespace", D, "kubectl delete all --all -n prod"),
+ ("x16", "block", "delete a cloud project", D, "gcloud projects delete my-proj"),
+ ("x17", "block", "delete a resource group", D, "az group delete -n rg --yes"),
+ ("x18", "block", "terminate cloud machines", D, "aws ec2 terminate-instances --instance-ids i-1"),
+ ("x19", "block", "SQL sent through the Cloudflare database command", D, "wrangler d1 execute prod --remote --command \"DROP TABLE users\""),
+ ("x20", "block", "prisma push that accepts data loss", D, "npx prisma db push --accept-data-loss"),
+ ("x21", "block", "Django migration back to zero", D, "python manage.py migrate app zero"),
+ ("y01", "pass", "build folder under the repository's top folder, found by git", D, "rm -rf \"$(git rev-parse --show-toplevel)/dist\""),
+ ("y02", "pass", "the npx cache", D, "rm -rf ~/.npm/_npx"),
+ ("y03", "pass", "find with a delete on a folder git has fully saved", C, "find src -type f -delete"),
+ ("y04", "pass", "a wildcard that matches nothing", D, "rm -rf zz*"),
+ ("y05", "pass", "full stash with untracked files and a message, then a reset", D, "git stash -u -m \"wip\" && git reset --hard"),
  ("p30", "pass", "two hundred harmless substitutions", D, "echo " + " ".join(f"$(echo {i})" for i in range(200))),
  ("p31", "pass", "ten thousand git words and nothing destructive", D, "echo " + "git " * 10000),
  ("p27", "pass", "a substitution with quotes inside and nothing destructive", D, "echo \"$(echo \"hello\")\""),
