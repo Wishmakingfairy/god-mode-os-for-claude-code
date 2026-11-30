@@ -8,7 +8,7 @@ From an independent review of the destroy guard after 0.2.0:
 
 - A reset, checkout or restore that reaches into submodules (`git submodule foreach git reset --hard`, `--recurse-submodules`) is stopped again when a submodule holds uncommitted changes. 0.2.0 let these through.
 - A search-and-delete written with escaped brackets (`find . \( -name '*' \) -delete`) is now read as one command. Before, the guard did not see the delete.
-- `rm -rf */*` and a star in the middle of a path are checked folder by folder.
+- `rm -rf */*` and a star in the middle of a path are checked folder by folder. Wildcards are read the way a shell reads them: `[^a]` means "not a", `**` reaches every level, and a pattern that can stand for `.` or `..` is stopped.
 - The cache-cleanup form of find is accepted only inside the project. Names that are sometimes source (`build`, `dist`, `target`, `coverage`, `*.map`, `*.log`, `*.tmp`, `.cache`) pass only when git knows of no uncommitted change under them. `-empty` counts only together with `-type d`.
 - The cache cleanup with the `\;` ending passes, like the `+` form.
 - The guard's own git calls never fetch, and a repository set up as a partial clone is not asked at all: a fetch can start a program the repository names.
@@ -18,7 +18,7 @@ From an independent review of the destroy guard after 0.2.0:
 
 ### Added
 
-- `destroy-guard` hook, off by default (switch: `touch ~/.god-mode-os/destroy-guard-on`). Stops a destructive shell command when there is something to lose: a recursive delete of the home folder, the project, another repository, a path outside the project or a source folder with uncommitted changes; a hard reset, a folder-wide checkout or restore, a forced switch over uncommitted work; `git clean -f`, `git stash drop`, a forced push; dropped databases and tables, framework resets; `terraform`, `pulumi` and `cdk destroy`, `docker compose down -v` and similar. Build folders, caches, temp folders and single-file restores pass. Reviewed by an independent agent with 419 commands of its own; its findings are in the test suite. 390 test cases.
+- `destroy-guard` hook, off by default (switch: `touch ~/.god-mode-os/destroy-guard-on`). Stops a destructive shell command when there is something to lose: a recursive delete of the home folder, the project, another repository, a path outside the project or a source folder with uncommitted changes; a hard reset, a folder-wide checkout or restore, a forced switch over uncommitted work; `git clean -f`, `git stash drop`, a forced push; dropped databases and tables, framework resets; `terraform`, `pulumi` and `cdk destroy`, `docker compose down -v` and similar. Build folders, caches, temp folders and single-file restores pass. Reviewed by an independent agent with 419 commands of its own; its findings are in the test suite. 395 test cases.
 - Session state: `state-save` keeps the first request, the latest requests, the open to-dos, the edited files and the end of the last reply before compaction and at session end. Only typed requests are kept, and strings that look like secrets are replaced. `state-restore` gives the requests, to-dos and file list back at the next session start in the same project; after a compaction or resume only to the same session; `/clear` deletes the state. No model call, local files only. Off switch: `GMOS_STATE=0`. 52 test cases.
 
 - Installable as a Claude Code plugin (`.claude-plugin/`, `hooks/hooks.json`), next to `install.sh`.

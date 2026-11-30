@@ -987,6 +987,23 @@ def repo_of(path, root):
     return root
 
 
+def shell_glob(pattern, raw):
+    """The paths a shell wildcard stands for, read the way a shell reads it where Python's
+    glob differs: "[^a]" means "not a", and "**" reaches every level (zsh, bash with
+    globstar). A pattern that can match "." or ".." is stopped: older shells let ".*" stand
+    for the folder itself and the one above."""
+    import fnmatch
+    import glob
+    pattern = pattern.replace('[^', '[!')
+    for part in pattern.split('/'):
+        # a shell matches a leading dot only when the pattern spells it out
+        if part.startswith('.') and any(c in part for c in '*?[') \
+                and (fnmatch.fnmatchcase('.', part) or fnmatch.fnmatchcase('..', part)):
+            raise Block(f"rm -r on '{raw}': a shell may read this pattern as '.' or '..', "
+                        "the folder itself or the one above.", "Name the folders you mean.")
+    return glob.glob(pattern, recursive=True)
+
+
 def spell_out(t, cwd, raw=None):
     """A target with a brace list or a wildcard, written out as the shell would: {a,b} becomes
     two targets, also when nested, and s* becomes the names it matches. A wildcard that matches
@@ -1017,7 +1034,7 @@ def spell_out(t, cwd, raw=None):
             if not cwd and not os.path.isabs(o):
                 final.append(o)         # no known folder: the caller stops a relative target
                 continue
-            found = glob.glob(o if os.path.isabs(o) else os.path.join(cwd, o))
+            found = shell_glob(o if os.path.isabs(o) else os.path.join(cwd, o), raw)
             if len(found) > 200:
                 raise Block(f"rm -r on '{raw}': the wildcard matches more than 200 paths.",
                             "Name the folders you mean.")
@@ -1060,10 +1077,7 @@ def check_rm(args, cwd, whole):
                 head = t[:-len(end)] if t.endswith(end) else ''
                 if head and any(c in head for c in '*?[') and (cwd or os.path.isabs(head)):
                     parts = head.split('/')
-                    if any(q.startswith('.') and any(c in q for c in '*?[') for q in parts):
-                        raise Block(f"rm -r on '{raw}': a shell may read the dot pattern as '.' and '..', "
-                                    "the folder itself and the one above.", "Name the folders you mean.")
-                    found = [f for f in glob.glob(head if os.path.isabs(head) else os.path.join(cwd, head))
+                    found = [f.rstrip('/') for f in shell_glob(head if os.path.isabs(head) else os.path.join(cwd, head), raw)
                              if os.path.isdir(f)]
                     if len(found) > 200:
                         raise Block(f"rm -r on '{raw}': the wildcard matches more than 200 folders.",
