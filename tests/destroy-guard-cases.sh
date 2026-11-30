@@ -43,6 +43,12 @@ git -C "$HOME/subm" init -q
 git -C "$HOME/subm" config user.email t@example.com && git -C "$HOME/subm" config user.name t
 git -C "$HOME/subm" add -A 2>/dev/null && git -C "$HOME/subm" commit -q -m first
 echo two > "$HOME/subm/vendor/lib/f.txt"
+# a project where folders with build-like names hold tracked source with uncommitted changes
+mkdir -p "$HOME/amb/tools/build" "$HOME/amb/data" "$HOME/amb/pkg/__pycache__" && git -C "$HOME/amb" init -q
+git -C "$HOME/amb" config user.email t@example.com && git -C "$HOME/amb" config user.name t
+echo one > "$HOME/amb/tools/build/gen.py" && echo one > "$HOME/amb/data/level1.map"
+git -C "$HOME/amb" add -A && git -C "$HOME/amb" commit -q -m first
+echo two > "$HOME/amb/tools/build/gen.py" && echo two > "$HOME/amb/data/level1.map"
 mkdir -p "$HOME/fakebin"
 printf '#!/bin/sh\necho "fatal: unable to read tree" >&2\nexit 128\n' > "$HOME/fakebin/git"
 chmod +x "$HOME/fakebin/git"
@@ -348,6 +354,28 @@ CASES = [
  ("u01", "block", "a folder that holds a submodule with uncommitted changes", H + "/subm", "rm -rf vendor"),
  ("u02", "block", "find with a delete over a folder that holds such a submodule", H + "/subm", "find vendor -type f -delete"),
  ("u03", "pass", "a folder whose submodule is fully committed", H + "/subm", "rm -rf vendor2"),
+ # ---- from the reviewer's recheck after the merge ----
+ ("v01", "block", "a hard reset in every submodule, one of them with uncommitted changes", H + "/subm", "git submodule foreach git reset --hard"),
+ ("v02", "block", "a hard reset that reaches into submodules", H + "/subm", "git reset --hard --recurse-submodules"),
+ ("v03", "block", "a restore that reaches into submodules", H + "/subm", "git restore --recurse-submodules ."),
+ ("v04", "block", "a restore in every submodule, nested ones too", H + "/subm", "git submodule foreach --recursive git restore ."),
+ ("v05", "block", "a cleanup search over a folder outside the project", D, "find ~/Documents -name dist -exec rm -rf {} +"),
+ ("v06", "block", "a cleanup search over the folder above the project", D, "find .. -name build -exec rm -rf {} +"),
+ ("v07", "block", "a folder named build that holds uncommitted source", H + "/amb", "find . -name build -exec rm -rf {} +"),
+ ("v08", "block", "files ending in .map that are uncommitted source", H + "/amb", "find . -name '*.map' -delete"),
+ ("v09", "block", "the same build folder, fed to the delete through a pipe", H + "/amb", "find . -type d -name build | xargs rm -rf"),
+ ("v10", "pass", "a pure cache name in the same tree", H + "/amb", "find . -name __pycache__ -type d -exec rm -rf {} +"),
+ ("v11", "block", "empty files deleted in a tree with uncommitted changes", D, "find . -type f -empty -delete"),
+ ("v12", "block", "empty entries of any kind deleted in a tree with uncommitted changes", D, "find . -empty -delete"),
+ ("v13", "block", "an escaped bracket around a pattern that matches everything", D, "find . \\( -name '*' \\) -delete"),
+ ("v14", "block", "an escaped bracket around two source patterns, uncommitted changes", D, "find . -type f \\( -name '*.py' -o -name '*.txt' \\) -delete"),
+ ("v15", "block", "an escaped bracket in a search over the home folder", D, "find ~ \\( -name '*.py' -o -name '*.md' \\) -delete"),
+ ("v16", "pass", "an escaped bracket in a search that deletes nothing", D, "find . \\( -name __pycache__ -o -name .git \\) -prune -o -print"),
+ ("v17", "pass", "the cache cleanup with the backslash-semicolon ending", D, "find . -name __pycache__ -type d -exec rm -rf {} \\;"),
+ ("v18", "pass", "compiled files removed with the backslash-semicolon ending", D, "find . -name '*.pyc' -exec rm -f {} \\;"),
+ ("v19", "block", "star slash star over a folder with uncommitted changes", D, "rm -rf */*"),
+ ("v20", "block", "a star in the middle of the path, over uncommitted changes", W, "rm -rf */sub/*"),
+ ("v21", "pass", "star slash star in a tree with nothing uncommitted", C, "rm -rf */*"),
  ("p30", "pass", "two hundred harmless substitutions", D, "echo " + " ".join(f"$(echo {i})" for i in range(200))),
  ("p31", "pass", "ten thousand git words and nothing destructive", D, "echo " + "git " * 10000),
  ("p27", "pass", "a substitution with quotes inside and nothing destructive", D, "echo \"$(echo \"hello\")\""),
@@ -516,11 +544,30 @@ code, _ = run(D, "git reset --hard")
 subprocess.run(["git", "-C", D, "config", "--remove-section", "filter.x.clean=sh -c 'touch " + H + "/smuggled' #"], check=False)
 if code != 2 or os.path.exists(H + "/smuggled"):
     failed += 1; print("FAIL  s14  a filter name built to smuggle an option into git is not used")
+# a repository set up as a partial clone: a missing object would make git fetch, and the fetch
+# starts a program named in the repository's settings
+PC = H + "/pc"
+os.makedirs(PC)
+g = lambda *args: subprocess.run(["git", "-C", PC] + list(args), capture_output=True, text=True)
+g("init", "-q"); g("config", "user.email", "t@example.com"); g("config", "user.name", "t")
+open(PC + "/a.txt", "w").write("one\n"); g("add", "-A"); g("commit", "-qm", "first")
+subprocess.run(["git", "clone", "-q", "--bare", PC, PC + "-remote"], capture_output=True)
+for k, v in (("remote.origin.url", PC + "-remote"), ("remote.origin.promisor", "true"),
+             ("remote.origin.partialclonefilter", "blob:none"), ("extensions.partialClone", "origin"),
+             ("remote.origin.uploadpack", "touch '" + H + "/fetch-ran'; git-upload-pack")):
+    g("config", k, v)
+tree = g("rev-parse", "HEAD^{tree}").stdout.strip()
+obj = PC + "/.git/objects/" + tree[:2] + "/" + tree[2:]
+os.chmod(obj, 0o644); os.remove(obj)
+open(PC + "/a.txt", "w").write("two\n")
+code, _ = run(PC, "git reset --hard")
+if code != 2 or os.path.exists(H + "/fetch-ran"):
+    failed += 1; print("FAIL  s15  the guard does not let git fetch a missing object (the fetch runs a program from the repository's settings)")
 log = H + "/.god-mode-os/events.jsonl"
 if not (os.path.exists(log) and "destroy-guard" in open(log).read()):
     failed += 1; print("FAIL  s06  a block is written to the event log")
 
-total = len(CASES) + len(extra) + 12
-print(f"TOTAL: {total} cases ({blocks} must block, {passes} must pass, 14 switch and message). Failed: {failed}.")
+total = len(CASES) + len(extra) + 13
+print(f"TOTAL: {total} cases ({blocks} must block, {passes} must pass, 15 switch and message). Failed: {failed}.")
 sys.exit(1 if failed else 0)
 PY

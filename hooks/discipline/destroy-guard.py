@@ -44,6 +44,10 @@ REBUILDABLE = {'__pycache__', '*.pyc', '*.pyo', '.pytest_cache', '.mypy_cache', 
                '.turbo', '.next', '.nuxt', '.parcel-cache', 'coverage', '.coverage', '.nyc_output',
                'dist', 'build', 'target', '.gradle', '*.orig', '*.rej', 'Thumbs.db', '*.map',
                '*.tsbuildinfo', '.eslintcache', '.sass-cache', '*.swp'}
+# Names from the list above that are usually build output but are sometimes source (a folder
+# tools/build, a game's level1.map). A find by one of these passes only when git knows of no
+# uncommitted change to a tracked file under that name.
+SOMETIMES_SOURCE = {'dist', 'build', 'target', 'coverage', '*.map', '*.log', '*.tmp', '.cache'}
 # What happened earlier in the same command line: `git stash && git reset --hard` loses nothing.
 CHAIN = {'saved': None, 'added': None}
 TEMP_ROOTS = ('/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp', '/var/folders', '/private/var/folders')
@@ -108,6 +112,37 @@ def is_temp(path):
     return any(path != r and inside(path, r) for r in TEMP_ROOTS) and not inside(path, real(HOME))
 
 
+# An escaped bracket or semicolon ( \( \) \; ) is an ordinary character for the shell, the way
+# find wants them. The tokenizer would hand them back looking like operators, so they travel
+# through it as stand-ins and are put back once the line is split into commands.
+_ESCAPED = {'(': '\ue001', ')': '\ue002', ';': '\ue003'}
+_UNESCAPE = str.maketrans({v: k for k, v in _ESCAPED.items()})
+
+
+def mark_escapes(text):
+    out, i, n, quote = [], 0, len(text), ''
+    while i < n:
+        ch = text[i]
+        if quote:
+            out.append(ch)
+            if ch == '\\' and quote == '"' and i + 1 < n:
+                out.append(text[i + 1])
+                i += 1
+            elif ch == quote:
+                quote = ''
+        elif ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+        elif ch == '\\' and i + 1 < n:
+            nxt = text[i + 1]
+            out.append(_ESCAPED.get(nxt, ch + nxt))
+            i += 1
+        else:
+            out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
 def split_commands(tokens):
     """Split a token list on shell control operators into simple commands.
     Returns (command, joiner): joiner is the operator that follows the command, '' at the end."""
@@ -118,7 +153,7 @@ def split_commands(tokens):
             out.append((cur, t))        # cur may be empty: the operator still counts
             cur = []
         else:
-            cur.append(t)
+            cur.append(t.translate(_UNESCAPE))
     if cur:
         out.append((cur, ''))
     return out
@@ -233,7 +268,7 @@ class Folders:
 
 
 def tokenize(text):
-    lex = shlex.shlex(text, posix=True, punctuation_chars=';&|()')
+    lex = shlex.shlex(mark_escapes(text), posix=True, punctuation_chars=';&|()')
     lex.whitespace_split = True
     lex.commenters = ''
     return list(lex)
@@ -677,7 +712,9 @@ SAFE_GIT = ['git', '-c', 'core.fsmonitor=', '-c', 'core.hooksPath=/dev/null', '-
             '--no-optional-locks']
 
 
-GIT_ENV = dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0')
+# GIT_NO_LAZY_FETCH: in a partial clone a missing object makes git fetch, and a fetch can
+# start a program the repository names (remote.*.uploadpack, an ext:: address)
+GIT_ENV = dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', GIT_NO_LAZY_FETCH='1')
 _OWN_FILTERS = {}
 
 
@@ -688,13 +725,17 @@ def names_own_filter(folder):
     a repository chose, and it does not try to switch filters off by name: names come from
     the repository too. So for such a repository it does not ask git about changes at all,
     and treats the tree as one that may hold uncommitted work.
+    The same holds for a repository set up as a partial clone: there a question to git can
+    turn into a fetch, and a fetch can start a program the repository names. (Older versions
+    of git do not know the switch that forbids the fetch, so the guard does not rely on it.)
     Reading the settings starts nothing. A filter in the user's own settings (git-lfs puts
     one there) is the user's choice and is left alone."""
     if folder not in _OWN_FILTERS:
         own = True
         try:
             r = subprocess.run(SAFE_GIT + ['-C', folder, 'config', '--show-scope', '--includes',
-                                           '--get-regexp', r'^filter\.'],
+                                           '--get-regexp',
+                                           r'^(filter\.|extensions\.partialclone$|remote\..*\.promisor$)'],
                                capture_output=True, text=True, timeout=3, env=GIT_ENV)
             # exit 1 with no output: no filter anywhere. exit 0: one line per setting, scope first
             if r.returncode in (0, 1) and not r.stderr.strip():
@@ -720,19 +761,21 @@ def git_out(folder, *args):
     return 'unknown', ''
 
 
-def git_dirty(folder, paths=None, tracked_only=False, submodules=False):
+def git_dirty(folder, paths=None, tracked_only=False, submodules=True):
     """True when the work tree (or these paths in it) holds changes that would be lost.
     No repository: False, there is nothing git could lose. When git cannot answer (it fails,
     or takes too long), True: the guard cannot tell, so it does not open the gate.
-    submodules: for a delete. Each submodule inside the paths is asked in the same careful
-    way, as a repository of its own (a reset or checkout leaves submodule content alone)."""
+    submodules: each submodule inside the paths is asked in the same careful way, as a
+    repository of its own. A plain reset leaves submodule content alone, but a reset with
+    --recurse-submodules or one run through `git submodule foreach` does not, and the guard
+    does not try to tell these apart."""
     state, _ = git_out(folder, 'rev-parse', '--git-dir')       # reads no file content
     if state == 'norepo':
         return False
     if state == 'unknown' or names_own_filter(folder):
         return True
     # status leaves submodules out: looking into one from here would run git with that
-    # repository's settings. A delete asks each one separately, below
+    # repository's settings. Each one is asked separately, below
     args = ['status', '--porcelain', '--ignore-submodules=all']
     if paths:
         args += ['--'] + list(paths)
@@ -1007,7 +1050,23 @@ def check_rm(args, cwd, whole):
                 raise Block(f"rm -r on '{raw}': the guard cannot tell whose home folder that is.",
                             "Use the full path of the folder you mean.")
             written_out += spell_out(t, cwd, raw)
+        import glob
+        spelled = []
         for t in written_out:
+            # "*/*" and "*/src/*": everything inside each folder the first part matches
+            for end in ('/*', '/.*'):
+                head = t[:-len(end)] if t.endswith(end) else ''
+                if head and any(c in head for c in '*?[') and (cwd or os.path.isabs(head)):
+                    found = [f for f in glob.glob(head if os.path.isabs(head) else os.path.join(cwd, head))
+                             if os.path.isdir(f)]
+                    if len(found) > 200:
+                        raise Block(f"rm -r on '{raw}': the wildcard matches more than 200 folders.",
+                                    "Name the folders you mean.")
+                    spelled += [f + end for f in found]
+                    break
+            else:
+                spelled.append(t)
+        for t in spelled:
             if t.rstrip('/').rsplit('/', 1)[-1] in ('*', '.*'):
                 t = t.rstrip('/')           # "*/" names every folder: the same as "*"
             star = t in ('*', '.*', './*', './.*') or t.endswith('/*') or t.endswith('/.*')
@@ -1076,6 +1135,8 @@ def fed_by_narrow_find(cwd):
             continue
         if not inside(path, root) or root in (real(HOME), '/'):
             return False
+        if may_be_source(args, repo_of(path, root)):
+            return False
     return True
 
 
@@ -1093,7 +1154,8 @@ def plain_rebuildable_find(args, extra_ok=()):
     """True when a find expression can only select things that hold nothing worth keeping.
     The expression may be one or more branches joined by -o. Every branch must be a plain AND
     of harmless tests and must contain a -name/-path with a name from REBUILDABLE, or -empty
-    (an empty file or folder holds nothing). A branch without such a test, a test this guard
+    together with -type d (git does not track an empty folder; an empty file such as
+    __init__.py or .gitkeep can matter). A branch without such a test, a test this guard
     does not know, or brackets can select something else, and then the find is not narrow.
     "-not -path X" and "! -name X" are allowed: leaving something out only narrows.
     extra_ok: actions allowed at the end of a branch, for example -delete."""
@@ -1101,6 +1163,7 @@ def plain_rebuildable_find(args, extra_ok=()):
     while k < len(args) and not args[k].startswith('-') and args[k] not in ('(', '!'):
         k += 1                                      # the roots
     selects = False                                 # this branch has a rebuildable name or -empty
+    empty = folders = False                         # -empty and -type d seen in this branch
     acted = False                                   # this branch has reached its delete action
     branches = 0
     while k < len(args):
@@ -1109,6 +1172,7 @@ def plain_rebuildable_find(args, extra_ok=()):
             if not selects:
                 return False
             selects, acted, branches = False, False, branches + 1
+            empty = folders = False
             k += 1
         elif acted:
             return False                            # nothing may follow the action in a branch
@@ -1124,9 +1188,15 @@ def plain_rebuildable_find(args, extra_ok=()):
             selects = True
             k += 2
         elif a == '-empty':
-            selects = True
+            empty = True
+            selects = selects or folders
             k += 1
-        elif a in ('-type', '-maxdepth', '-mindepth'):
+        elif a == '-type':
+            if k + 1 < len(args) and args[k + 1] == 'd':
+                folders = True
+                selects = selects or empty
+            k += 2
+        elif a in ('-maxdepth', '-mindepth'):
             k += 2
         elif a in ('-prune', '-print', '-print0', '-depth', '-a', '-and'):
             k += 1
@@ -1150,6 +1220,19 @@ def plain_rebuildable_find(args, extra_ok=()):
     return selects
 
 
+def may_be_source(args, repo):
+    """True when the find selects by a name that is sometimes source, and git knows of an
+    uncommitted change to a tracked file under such a name anywhere in the repository."""
+    names = [args[k + 1] for k, a in enumerate(args[:-1])
+             if a in ('-name', '-iname', '-path', '-ipath') and args[k + 1] in SOMETIMES_SOURCE]
+    if not names:
+        return False
+    specs = []
+    for n in names:
+        specs += [':(top,glob)**/' + n, ':(top,glob)**/' + n + '/**']
+    return git_dirty(repo, specs, tracked_only=True, submodules=False)
+
+
 def check_find(args, cwd):
     cwd = cwd or ROOT['path'] or HOME
     if '-delete' not in args and not ('-exec' in args and 'rm' in args):
@@ -1169,10 +1252,17 @@ def check_find(args, cwd):
             continue
         broad = path in ('/', real(HOME)) or os.path.dirname(path) == '/'
         whole_project = inside(root, path) or not inside(path, root)
-        if broad or everything or (whole_project and not filtered and not rebuildable):
+        # the cache-cleanup form is trusted only inside the project, and only when its names
+        # do not cover uncommitted source
+        narrow = rebuildable and inside(path, root) and root not in (real(HOME), '/') \
+            and not may_be_source(args, repo_of(path, root))
+        if rebuildable and not inside(path, root):
+            raise Block(f"find with a delete on '{r}', a folder outside this project.",
+                        "Run it without the delete first and read the list.")
+        if broad or everything or (whole_project and not filtered and not narrow):
             raise Block(f"find with a delete on '{r}'" + ('' if filtered and not everything else ' and no real filter') + '.',
                         "Run it without the delete first and read the list.")
-        if not rebuildable and os.path.isdir(path) and git_dirty(repo_of(path, root), [path], tracked_only=True, submodules=True):
+        if not narrow and os.path.isdir(path) and git_dirty(repo_of(path, root), [path], tracked_only=True, submodules=True):
             raise Block(f"find with a delete on '{r}', which holds changes that are not committed.",
                         "Commit or stash the changes first, or run it without the delete and read the list.")
 
