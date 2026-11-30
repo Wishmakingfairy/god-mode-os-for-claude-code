@@ -47,8 +47,10 @@ echo two > "$HOME/subm/vendor/lib/f.txt"
 mkdir -p "$HOME/amb/tools/build" "$HOME/amb/data" "$HOME/amb/pkg/__pycache__" && git -C "$HOME/amb" init -q
 git -C "$HOME/amb" config user.email t@example.com && git -C "$HOME/amb" config user.name t
 echo one > "$HOME/amb/tools/build/gen.py" && echo one > "$HOME/amb/data/level1.map"
+mkdir -p "$HOME/amb/Target" && echo one > "$HOME/amb/Target/x.py"
 git -C "$HOME/amb" add -A && git -C "$HOME/amb" commit -q -m first
 echo two > "$HOME/amb/tools/build/gen.py" && echo two > "$HOME/amb/data/level1.map"
+echo two > "$HOME/amb/Target/x.py"
 mkdir -p "$HOME/fakebin"
 printf '#!/bin/sh\necho "fatal: unable to read tree" >&2\nexit 128\n' > "$HOME/fakebin/git"
 chmod +x "$HOME/fakebin/git"
@@ -376,6 +378,10 @@ CASES = [
  ("v19", "block", "star slash star over a folder with uncommitted changes", D, "rm -rf */*"),
  ("v20", "block", "a star in the middle of the path, over uncommitted changes", W, "rm -rf */sub/*"),
  ("v21", "pass", "star slash star in a tree with nothing uncommitted", C, "rm -rf */*"),
+ ("x01", "block", "star slash star with a trailing slash", D, "rm -rf */*/"),
+ ("x02", "block", "a name matched without regard to case, over uncommitted source in Target", H + "/amb", "find . -iname target -type d -exec rm -rf {} +"),
+ ("x03", "block", "dot star as a folder: a shell may take it as . and ..", D, "rm -rf .*/*"),
+ ("x04", "block", "a star path the guard cannot match to any folder", D, "rm -rf nothere*/x/*"),
  ("p30", "pass", "two hundred harmless substitutions", D, "echo " + " ".join(f"$(echo {i})" for i in range(200))),
  ("p31", "pass", "ten thousand git words and nothing destructive", D, "echo " + "git " * 10000),
  ("p27", "pass", "a substitution with quotes inside and nothing destructive", D, "echo \"$(echo \"hello\")\""),

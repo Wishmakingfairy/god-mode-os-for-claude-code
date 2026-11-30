@@ -1053,15 +1053,26 @@ def check_rm(args, cwd, whole):
         import glob
         spelled = []
         for t in written_out:
+            if t.rstrip('/').rsplit('/', 1)[-1] in ('*', '.*'):
+                t = t.rstrip('/')           # "*/" names every folder: the same as "*"
             # "*/*" and "*/src/*": everything inside each folder the first part matches
             for end in ('/*', '/.*'):
                 head = t[:-len(end)] if t.endswith(end) else ''
                 if head and any(c in head for c in '*?[') and (cwd or os.path.isabs(head)):
+                    parts = head.split('/')
+                    if any(q.startswith('.') and any(c in q for c in '*?[') for q in parts):
+                        raise Block(f"rm -r on '{raw}': a shell may read the dot pattern as '.' and '..', "
+                                    "the folder itself and the one above.", "Name the folders you mean.")
                     found = [f for f in glob.glob(head if os.path.isabs(head) else os.path.join(cwd, head))
                              if os.path.isdir(f)]
                     if len(found) > 200:
                         raise Block(f"rm -r on '{raw}': the wildcard matches more than 200 folders.",
                                     "Name the folders you mean.")
+                    if not found:
+                        # the guard sees no match; the shell may. Check the folder the first
+                        # wildcard stands in, as if everything in it were named
+                        k = next(i for i, q in enumerate(parts) if any(c in q for c in '*?['))
+                        found = ['/'.join(parts[:k]) or ('/' if head.startswith('/') else '.')]
                     spelled += [f + end for f in found]
                     break
             else:
@@ -1229,7 +1240,8 @@ def may_be_source(args, repo):
         return False
     specs = []
     for n in names:
-        specs += [':(top,glob)**/' + n, ':(top,glob)**/' + n + '/**']
+        # icase: find may match without regard to case (-iname), and so do some file systems
+        specs += [':(top,glob,icase)**/' + n, ':(top,glob,icase)**/' + n + '/**']
     return git_dirty(repo, specs, tracked_only=True, submodules=False)
 
 
