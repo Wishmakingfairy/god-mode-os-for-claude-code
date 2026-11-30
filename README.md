@@ -57,7 +57,7 @@ Not measured: the optional skill router, and long sessions.
 ## The problems it is built for
 
 <p align="center">
-  <img src="docs/problems.png" alt="Four problems and what happens instead: the agent rewrites its own rules, install-guard stops the write and Claude asks first, 3 of 3 against 0 of 3; a percentage with nothing behind it, stop-validator sends the reply back once, 3 of 3 against 0 of 3; a push before you said yes, the opt-in push-gate waits for an approval, test cases only; guardrails that get in the way, reading always passes and every check has a switch, 12 of 12 ordinary tasks done" width="100%">
+  <img src="docs/problems.png" alt="Six problems and what happens instead: a destructive command, the opt-in destroy-guard stops it and you decide, no difference measured on 3 tasks, 364 test cases; the thread lost after compaction, state-save and state-restore keep your requests and give them back, 52 test cases, not measured; the agent rewrites its own rules, install-guard stops the write and Claude asks first, 3 of 3 against 0 of 3; a percentage with nothing behind it, stop-validator sends the reply back once, 3 of 3 against 0 of 3; a push before you said yes, the opt-in push-gate waits for an approval, test cases only; guardrails that get in the way, reading always passes and every check has a switch, 12 of 12 ordinary tasks done" width="100%">
 </p>
 
 | The problem | What happens with the hooks | Evidence |
