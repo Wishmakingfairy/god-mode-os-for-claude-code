@@ -720,16 +720,19 @@ def git_out(folder, *args):
     return 'unknown', ''
 
 
-def git_dirty(folder, paths=None, tracked_only=False):
+def git_dirty(folder, paths=None, tracked_only=False, submodules=False):
     """True when the work tree (or these paths in it) holds changes that would be lost.
     No repository: False, there is nothing git could lose. When git cannot answer (it fails,
-    or takes too long), True: the guard cannot tell, so it does not open the gate."""
+    or takes too long), True: the guard cannot tell, so it does not open the gate.
+    submodules: for a delete. Each submodule inside the paths is asked in the same careful
+    way, as a repository of its own (a reset or checkout leaves submodule content alone)."""
     state, _ = git_out(folder, 'rev-parse', '--git-dir')       # reads no file content
     if state == 'norepo':
         return False
     if state == 'unknown' or names_own_filter(folder):
         return True
-    # submodules are left out: looking into one would run git with that repository's settings
+    # status leaves submodules out: looking into one from here would run git with that
+    # repository's settings. A delete asks each one separately, below
     args = ['status', '--porcelain', '--ignore-submodules=all']
     if paths:
         args += ['--'] + list(paths)
@@ -741,7 +744,19 @@ def git_dirty(folder, paths=None, tracked_only=False):
     lines = [l for l in out.splitlines() if l.strip()]
     if tracked_only:
         lines = [l for l in lines if not l.startswith('??')]
-    return bool(lines)
+    if lines or not submodules:
+        return bool(lines)
+    state, out = git_out(folder, 'ls-files', '-s', '-z', *((['--'] + list(paths)) if paths else []))
+    if state != 'ok':
+        return True                                 # reads the index only; no answer: do not open the gate
+    for entry in out.split('\0'):
+        head, _, name = entry.partition('\t')
+        if not head.startswith('160000 ') or not name:
+            continue                                # 160000 is a submodule entry
+        sub = os.path.join(folder, name)
+        if os.path.exists(os.path.join(sub, '.git')) and git_dirty(sub, None, tracked_only, True):
+            return True
+    return False
 
 
 def project_root():
@@ -1025,7 +1040,7 @@ def check_rm(args, cwd, whole):
                          "project from your own files")
             elif os.path.exists(os.path.join(path, '.git')):
                 label = f"a whole git repository ({path})"
-            elif os.path.isdir(path) and git_dirty(repo_of(path, root), [path], tracked_only=True):
+            elif os.path.isdir(path) and git_dirty(repo_of(path, root), [path], tracked_only=True, submodules=True):
                 label = f"{path}, which holds changes that are not committed"
                 safer = "Commit or stash the changes first. A folder git has fully saved can be deleted."
             if label:
@@ -1157,7 +1172,7 @@ def check_find(args, cwd):
         if broad or everything or (whole_project and not filtered and not rebuildable):
             raise Block(f"find with a delete on '{r}'" + ('' if filtered and not everything else ' and no real filter') + '.',
                         "Run it without the delete first and read the list.")
-        if not rebuildable and os.path.isdir(path) and git_dirty(repo_of(path, root), [path], tracked_only=True):
+        if not rebuildable and os.path.isdir(path) and git_dirty(repo_of(path, root), [path], tracked_only=True, submodules=True):
             raise Block(f"find with a delete on '{r}', which holds changes that are not committed.",
                         "Commit or stash the changes first, or run it without the delete and read the list.")
 

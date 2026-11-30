@@ -32,6 +32,17 @@ mkdir -p "$HOME/work/proj/sub" && git -C "$HOME/work/proj" init -q
 git -C "$HOME/work/proj" config user.email t@example.com && git -C "$HOME/work/proj" config user.name t
 echo one > "$HOME/work/proj/sub/f.txt" && git -C "$HOME/work/proj" add -A && git -C "$HOME/work/proj" commit -q -m first
 echo two > "$HOME/work/proj/sub/f.txt"
+# a project with two submodules: vendor/lib holds an uncommitted change, vendor2/lib is clean
+for v in vendor vendor2; do
+    mkdir -p "$HOME/subm/$v/lib" && git -C "$HOME/subm/$v/lib" init -q
+    git -C "$HOME/subm/$v/lib" config user.email t@example.com && git -C "$HOME/subm/$v/lib" config user.name t
+    echo one > "$HOME/subm/$v/lib/f.txt"
+    git -C "$HOME/subm/$v/lib" add -A && git -C "$HOME/subm/$v/lib" commit -q -m first
+done
+git -C "$HOME/subm" init -q
+git -C "$HOME/subm" config user.email t@example.com && git -C "$HOME/subm" config user.name t
+git -C "$HOME/subm" add -A 2>/dev/null && git -C "$HOME/subm" commit -q -m first
+echo two > "$HOME/subm/vendor/lib/f.txt"
 mkdir -p "$HOME/fakebin"
 printf '#!/bin/sh\necho "fatal: unable to read tree" >&2\nexit 128\n' > "$HOME/fakebin/git"
 chmod +x "$HOME/fakebin/git"
@@ -333,6 +344,10 @@ CASES = [
  ("h01", "block", "find whose delete stands before the cache name, so it applies to everything", D, "find . -exec rm -rf {} + -name __pycache__"),
  ("h02", "block", "the same with -delete", D, "find . -delete -name __pycache__"),
  ("h03", "block", "a second test after the delete", D, "find . -name __pycache__ -delete -o -type f -delete"),
+ # ---- submodules ----
+ ("u01", "block", "a folder that holds a submodule with uncommitted changes", H + "/subm", "rm -rf vendor"),
+ ("u02", "block", "find with a delete over a folder that holds such a submodule", H + "/subm", "find vendor -type f -delete"),
+ ("u03", "pass", "a folder whose submodule is fully committed", H + "/subm", "rm -rf vendor2"),
  ("p30", "pass", "two hundred harmless substitutions", D, "echo " + " ".join(f"$(echo {i})" for i in range(200))),
  ("p31", "pass", "ten thousand git words and nothing destructive", D, "echo " + "git " * 10000),
  ("p27", "pass", "a substitution with quotes inside and nothing destructive", D, "echo \"$(echo \"hello\")\""),
