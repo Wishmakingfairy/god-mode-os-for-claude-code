@@ -101,6 +101,8 @@ PROTECTED_PATHS+=(
     "$GMOS_HOME/forbidden-write-paths.txt"
     "$GMOS_HOME/push-gate-on"
     "$GMOS_HOME/dash-guard-on"
+    "$GMOS_HOME/destroy-guard-on"
+    "$GMOS_HOME/state/"
 )
 
 is_protected_path() {

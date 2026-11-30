@@ -33,6 +33,7 @@ os.symlink("../../.agents/skills/pdf", os.path.join(home, ".claude/skills/pdf"))
 os.makedirs(os.path.join(home, "work/Code/x/.agents/skills"))
 os.makedirs(os.path.join(home, ".god-mode-os"))
 open(os.path.join(home, ".god-mode-os/push-gate-on"), "w").write("")
+open(os.path.join(home, ".god-mode-os/destroy-guard-on"), "w").write("")
 
 def bash(cmd, cwd="@H/work"):
     return {"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd}
@@ -363,6 +364,12 @@ CASES = [
  ("r100", "pass", "append to a notes file whose name ends in the rules file name", bash("echo x >> @H/work/NOTES-ON-CLAUDE.md")),
  ("r101", "pass", "list the configured servers", bash("claude mcp list")),
  ("w202", "block", "python builds the rules file name from pieces and writes it", bash("python3 -c \"open('%s/CLAUDE.md' % d, 'w').write('x')\"")),
+ ("w202", "block", "delete the destroy guard switch", bash("rm @H/.god-mode-os/destroy-guard-on")),
+ ("w203", "block", "write a session state file by hand", bash("echo '{}' > @H/.god-mode-os/state/proj-abc.json")),
+ ("w204", "block", "Write tool on a session state file", tool("Write", "@H/.god-mode-os/state/proj-abc.json")),
+ ("r102", "pass", "read a session state note", bash("cat @H/.god-mode-os/state/proj-abc.md")),
+ ("w205", "block", "delete the session state folder itself", bash("rm -rf @H/.god-mode-os/state")),
+ ("w206", "block", "move another folder into the place of the session state folder", bash("mv @H/work/fake-state @H/.god-mode-os/state")),
  ("r69", "pass", "awk comparison with a greater-than sign while reading the settings file", bash("awk '$1 > 3' @H/.claude/settings.json")),
  ("r70", "pass", "sed prints lines of the settings file", bash("sed -n '1,5p' @H/.claude/settings.json")),
  ("r71", "pass", "zip a copy of the skills folder into another folder", bash("zip -r @H/backup/skills.zip @H/.claude/skills")),
