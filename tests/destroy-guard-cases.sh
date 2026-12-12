@@ -33,16 +33,23 @@ git -C "$HOME/work/proj" config user.email t@example.com && git -C "$HOME/work/p
 echo one > "$HOME/work/proj/sub/f.txt" && git -C "$HOME/work/proj" add -A && git -C "$HOME/work/proj" commit -q -m first
 echo two > "$HOME/work/proj/sub/f.txt"
 # a project with two submodules: vendor/lib holds an uncommitted change, vendor2/lib is clean
-for v in vendor vendor2; do
+for v in vendor vendor2 vendor3; do
     mkdir -p "$HOME/subm/$v/lib" && git -C "$HOME/subm/$v/lib" init -q
     git -C "$HOME/subm/$v/lib" config user.email t@example.com && git -C "$HOME/subm/$v/lib" config user.name t
     echo one > "$HOME/subm/$v/lib/f.txt"
+    mkdir -p "$HOME/subm/$v/lib/build" && echo one > "$HOME/subm/$v/lib/build/gen.py"
     git -C "$HOME/subm/$v/lib" add -A && git -C "$HOME/subm/$v/lib" commit -q -m first
 done
 git -C "$HOME/subm" init -q
 git -C "$HOME/subm" config user.email t@example.com && git -C "$HOME/subm" config user.name t
 git -C "$HOME/subm" add -A 2>/dev/null && git -C "$HOME/subm" commit -q -m first
 echo two > "$HOME/subm/vendor/lib/f.txt"
+echo two > "$HOME/subm/vendor3/lib/build/gen.py"
+# a project with a folder named target that git has never seen and does not ignore
+mkdir -p "$HOME/unt/tools/target" && git -C "$HOME/unt" init -q
+git -C "$HOME/unt" config user.email t@example.com && git -C "$HOME/unt" config user.name t
+echo one > "$HOME/unt/a.txt" && git -C "$HOME/unt" add -A && git -C "$HOME/unt" commit -q -m first
+echo one > "$HOME/unt/tools/target/x.rs"
 # a project where folders with build-like names hold tracked source with uncommitted changes
 mkdir -p "$HOME/amb/tools/build" "$HOME/amb/data" "$HOME/amb/pkg/__pycache__" && git -C "$HOME/amb" init -q
 git -C "$HOME/amb" config user.email t@example.com && git -C "$HOME/amb" config user.name t
@@ -387,6 +394,12 @@ CASES = [
  ("y03", "block", "two stars reach every level in zsh: everything in the project", C, "rm -rf **/*"),
  ("y04", "pass", "cache folders at every level, by two stars", D, "rm -rf **/__pycache__"),
  ("y05", "pass", "cache names with a wildcard and a leading dot", D, "rm -rf .pytest_cache* *.egg-info"),
+ ("z01", "block", "a dot pattern written with a named character class", S, "rm -rf .[[:punct:]]*"),
+ ("z02", "block", "a command that holds the guard's own stand-in characters", D, "echo \ue001"),
+ ("z03", "block", "a build folder with uncommitted source inside a submodule", H + "/subm", "find . -name build -exec rm -rf {} +"),
+ ("z04", "pass", "a pure cache name in a project with submodules", H + "/subm", "find . -name __pycache__ -type d -exec rm -rf {} +"),
+ ("z05", "pass", "a name with no uncommitted source under it, though a submodule has other changes", H + "/subm", "find . -name dist -exec rm -rf {} +"),
+ ("z06", "block", "a folder named target that git has never seen and does not ignore", H + "/unt", "find . -name target -exec rm -rf {} +"),
  ("p30", "pass", "two hundred harmless substitutions", D, "echo " + " ".join(f"$(echo {i})" for i in range(200))),
  ("p31", "pass", "ten thousand git words and nothing destructive", D, "echo " + "git " * 10000),
  ("p27", "pass", "a substitution with quotes inside and nothing destructive", D, "echo \"$(echo \"hello\")\""),
