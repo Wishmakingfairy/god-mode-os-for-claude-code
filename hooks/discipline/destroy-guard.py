@@ -45,8 +45,8 @@ REBUILDABLE = {'__pycache__', '*.pyc', '*.pyo', '.pytest_cache', '.mypy_cache', 
                'dist', 'build', 'target', '.gradle', '*.orig', '*.rej', 'Thumbs.db', '*.map',
                '*.tsbuildinfo', '.eslintcache', '.sass-cache', '*.swp'}
 # Names from the list above that are usually build output but are sometimes source (a folder
-# tools/build, a game's level1.map). A find by one of these passes only when git knows of no
-# uncommitted change to a tracked file under that name.
+# tools/build, a game's level1.map). A find by one of these passes only when everything under
+# that name is either saved in git or ignored by it.
 SOMETIMES_SOURCE = {'dist', 'build', 'target', 'coverage', '*.map', '*.log', '*.tmp', '.cache'}
 # What happened earlier in the same command line: `git stash && git reset --hard` loses nothing.
 CHAIN = {'saved': None, 'added': None}
@@ -120,6 +120,10 @@ _UNESCAPE = str.maketrans({v: k for k, v in _ESCAPED.items()})
 
 
 def mark_escapes(text):
+    if any(c in text for c in _ESCAPED.values()):
+        # typed into the command, a stand-in would be read as a bracket or a semicolon
+        raise Block("the command holds characters the guard uses for its own bookkeeping "
+                    "(U+E001 to U+E003).", "Remove them from the command.")
     out, i, n, quote = [], 0, len(text), ''
     while i < n:
         ch = text[i]
@@ -778,6 +782,8 @@ def git_dirty(folder, paths=None, tracked_only=False, submodules=True):
     # repository's settings. Each one is asked separately, below
     args = ['status', '--porcelain', '--ignore-submodules=all']
     if paths:
+        if all(q.startswith(':(') for q in paths):
+            args.append('--untracked-files=all')    # a name pattern must see into new folders
         args += ['--'] + list(paths)
     state, out = git_out(folder, *args)
     if state == 'norepo':
@@ -789,7 +795,11 @@ def git_dirty(folder, paths=None, tracked_only=False, submodules=True):
         lines = [l for l in lines if not l.startswith('??')]
     if lines or not submodules:
         return bool(lines)
-    state, out = git_out(folder, 'ls-files', '-s', '-z', *((['--'] + list(paths)) if paths else []))
+    # a name pattern (":(top,glob)**/build") is a question for every submodule; a plain path
+    # only for the submodules under it
+    by_name = bool(paths) and all(q.startswith(':(') for q in paths)
+    state, out = git_out(folder, 'ls-files', '-s', '-z',
+                         *((['--'] + list(paths)) if paths and not by_name else []))
     if state != 'ok':
         return True                                 # reads the index only; no answer: do not open the gate
     for entry in out.split('\0'):
@@ -797,7 +807,8 @@ def git_dirty(folder, paths=None, tracked_only=False, submodules=True):
         if not head.startswith('160000 ') or not name:
             continue                                # 160000 is a submodule entry
         sub = os.path.join(folder, name)
-        if os.path.exists(os.path.join(sub, '.git')) and git_dirty(sub, None, tracked_only, True):
+        if os.path.exists(os.path.join(sub, '.git')) \
+                and git_dirty(sub, paths if by_name else None, tracked_only, True):
             return True
     return False
 
@@ -990,17 +1001,20 @@ def repo_of(path, root):
 def shell_glob(pattern, raw):
     """The paths a shell wildcard stands for, read the way a shell reads it where Python's
     glob differs: "[^a]" means "not a", and "**" reaches every level (zsh, bash with
-    globstar). A pattern that can match "." or ".." is stopped: older shells let ".*" stand
-    for the folder itself and the one above."""
-    import fnmatch
+    globstar). A dot pattern that could stand for "." or ".." is stopped: older shells let
+    ".*" mean the folder itself and the one above."""
     import glob
     pattern = pattern.replace('[^', '[!')
     for part in pattern.split('/'):
-        # a shell matches a leading dot only when the pattern spells it out
-        if part.startswith('.') and any(c in part for c in '*?[') \
-                and (fnmatch.fnmatchcase('.', part) or fnmatch.fnmatchcase('..', part)):
-            raise Block(f"rm -r on '{raw}': a shell may read this pattern as '.' or '..', "
-                        "the folder itself or the one above.", "Name the folders you mean.")
+        # A shell matches a leading dot only when the pattern spells it out. Such a pattern
+        # is safe only when at least one more plain character follows the dot before the
+        # first wildcard (".pytest_cache*"): then it cannot stand for "." or "..". The guard
+        # does not try to work out what a bracket or a named class matches.
+        if part.startswith('.') and any(c in part for c in '*?['):
+            plain = re.match(r'[^*?\[]*', part).group(0)
+            if len(plain) < 2 or plain == '..':
+                raise Block(f"rm -r on '{raw}': a shell may read this pattern as '.' or '..', "
+                            "the folder itself or the one above.", "Name the folders you mean.")
     return glob.glob(pattern, recursive=True)
 
 
@@ -1246,8 +1260,9 @@ def plain_rebuildable_find(args, extra_ok=()):
 
 
 def may_be_source(args, repo):
-    """True when the find selects by a name that is sometimes source, and git knows of an
-    uncommitted change to a tracked file under such a name anywhere in the repository."""
+    """True when the find selects by a name that is sometimes source, and something under
+    such a name is not saved in git: a changed tracked file, or a file git has never seen
+    and does not ignore. Submodules are asked the same question."""
     names = [args[k + 1] for k, a in enumerate(args[:-1])
              if a in ('-name', '-iname', '-path', '-ipath') and args[k + 1] in SOMETIMES_SOURCE]
     if not names:
@@ -1256,7 +1271,7 @@ def may_be_source(args, repo):
     for n in names:
         # icase: find may match without regard to case (-iname), and so do some file systems
         specs += [':(top,glob,icase)**/' + n, ':(top,glob,icase)**/' + n + '/**']
-    return git_dirty(repo, specs, tracked_only=True, submodules=False)
+    return git_dirty(repo, specs, tracked_only=False, submodules=True)
 
 
 def check_find(args, cwd):
@@ -1282,6 +1297,10 @@ def check_find(args, cwd):
         # do not cover uncommitted source
         narrow = rebuildable and inside(path, root) and root not in (real(HOME), '/') \
             and not may_be_source(args, repo_of(path, root))
+        if rebuildable and inside(path, root) and not narrow and root not in (real(HOME), '/'):
+            raise Block(f"find with a delete on '{r}' by a name that is usually build output, but here "
+                        "something under that name is not saved in git.",
+                        "Run it without the delete first and read the list, or commit the files.")
         if rebuildable and not inside(path, root):
             raise Block(f"find with a delete on '{r}', a folder outside this project.",
                         "Run it without the delete first and read the list.")

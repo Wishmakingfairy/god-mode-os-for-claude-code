@@ -1,6 +1,6 @@
 {
   "name": "god-mode-os",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Discipline hooks for Claude Code: guards your Claude config against agent writes, blocks unbacked file and number claims, and keeps session notes out of your repos. Local only.",
   "author": {
     "name": "Harald Gabrans Zukovs",

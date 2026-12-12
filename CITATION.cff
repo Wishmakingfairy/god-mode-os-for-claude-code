@@ -6,8 +6,8 @@ type: software
 authors:
   - family-names: "Gabrans Zukovs"
     given-names: "Harald"
-version: 0.2.0
-date-released: 2026-11-29
+version: 0.2.1
+date-released: 2026-12-12
 license: MIT
 repository-code: "https://github.com/Wishmakingfairy/god-mode-os-for-claude-code"
 url: "https://github.com/Wishmakingfairy/god-mode-os-for-claude-code"
